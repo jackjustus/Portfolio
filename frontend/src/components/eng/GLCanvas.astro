@@ -6,29 +6,36 @@
 </slot>
 
 <script>
-    import {createShader, createProgram} from "../../scripts/gl";
+    import {createShader, createProgram, setRectangle} from "../../scripts/gl";
 
 
-    const canvas = document.querySelector<HTMLCanvasElement>("#can");
+    const canvas = document.querySelector("#can") as HTMLCanvasElement | null;
     if (!canvas) throw new Error("no canvas");
     const gl = canvas.getContext("webgl2");
     if (!gl) throw new Error("webgl2");
-    var vertexShaderSource = `#version 300 es
+    const vertexShaderSource = `#version 300 es
  
 // an attribute is an input (in) to a vertex shader.
 // It will receive data from a buffer
-in vec4 a_position;
+in vec2 a_position;
  
-// all shaders have a main function
-void main() {
+  uniform vec2 u_resolution;
  
-  // gl_Position is a special variable a vertex shader
-  // is responsible for setting
-  gl_Position = a_position;
-}
+  void main() {
+    // convert the position from pixels to 0.0 to 1.0
+    vec2 zeroToOne = a_position / u_resolution;
+ 
+    // convert from 0->1 to 0->2
+    vec2 zeroToTwo = zeroToOne * 2.0;
+ 
+    // convert from 0->2 to -1->+1 (clip space)
+    vec2 clipSpace = zeroToTwo - 1.0;
+ 
+       gl_Position = vec4(clipSpace * vec2(1, -1), 0, 1);
+  }
 `;
 
-    var fragmentShaderSource = `#version 300 es
+    const fragmentShaderSource = `#version 300 es
  
 // fragment shaders don't have a default precision so we need
 // to pick one. highp is a good default. It means "high precision"
@@ -36,51 +43,42 @@ precision highp float;
  
 // we need to declare an output for the fragment shader
 out vec4 outColor;
+uniform vec4 u_color;
  
 void main() {
   // Just set the output to a constant reddish-purple
-  outColor = vec4(1, 0, 0.5, 1);
+  outColor = u_color;
 }
 `;
 
-    var vertexShader = createShader(gl, gl.VERTEX_SHADER, vertexShaderSource);
+    const vertexShader = createShader(gl, gl.VERTEX_SHADER, vertexShaderSource);
     if (!vertexShader) throw new Error("no vertex shader");
-    var fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSource);
+    const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSource);
     if (!fragmentShader) throw new Error("no fragment shader");
 
 
-    if (program) {
-        console.log(gl.getProgramInfoLog(program));
-        gl.deleteProgram(program);
-    }
-
-    var program = createProgram(gl, vertexShader, fragmentShader);
+    const program = createProgram(gl, vertexShader, fragmentShader);
     if (!program) throw new Error("no program");
 
-    var positionAttributeLocation = gl.getAttribLocation(program, "a_position");
-    var positionBuffer = gl.createBuffer();
+    const positionAttributeLocation = gl.getAttribLocation(program, "a_position");
+    const positionBuffer = gl.createBuffer();
 
     gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
 
-    // three 2d points
-    var positions = [
-        0, 0,
-        0, 0.5,
-        0.7, 0,
-    ];
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.STATIC_DRAW);
+    const resolutionUniformLocation = gl.getUniformLocation(program, "u_resolution");
 
-    var vao = gl.createVertexArray();
+    var colorLocation = gl.getUniformLocation(program, "u_color");
+    const vao = gl.createVertexArray();
 
     gl.bindVertexArray(vao);
 
     gl.enableVertexAttribArray(positionAttributeLocation);
 
-    var size = 2;          // 2 components per iteration
-    var type = gl.FLOAT;   // the data is 32bit floats
-    var normalize = false; // don't normalize the data
-    var stride = 0;        // 0 = move forward size * sizeof(type) each iteration to get the next position
-    var offset = 0;        // start at the beginning of the buffer
+    const size = 2;          // 2 components per iteration
+    const type = gl.FLOAT;   // the data is 32bit floats
+    const normalize = false; // don't normalize the data
+    const stride = 0;        // 0 = move forward size * sizeof(type) each iteration to get the next position
+    // const offset = 0;        // start at the beginning of the buffer
     gl.vertexAttribPointer(
         positionAttributeLocation, size, type, normalize, stride, offset);
 
@@ -93,11 +91,40 @@ void main() {
     gl.clear(gl.COLOR_BUFFER_BIT);
     // Tell it to use our program (pair of shaders)
     gl.useProgram(program);
+    // Pass in the canvas resolution so we can convert from
+    // pixels to clip space in the shader
+    gl.uniform2f(resolutionUniformLocation, gl.canvas.width, gl.canvas.height);
     // Bind the attribute/buffer set we want.
     gl.bindVertexArray(vao);
-    var primitiveType = gl.TRIANGLES;
-    var offset = 0;
-    var count = 3;
-    gl.drawArrays(primitiveType, offset, count);
+
+    // draw 50 random rectangles in random colors
+    for (var ii = 0; ii < 50; ++ii) {
+        // Setup a random rectangle
+        setRectangle(
+            gl, randomInt(300), randomInt(300), randomInt(300), randomInt(300));
+
+        // Set a random color.
+        gl.uniform4f(colorLocation, Math.random(), Math.random(), Math.random(), 1);
+
+        // Draw the rectangle.
+        var primitiveType = gl.TRIANGLES;
+        var offset = 0;
+        var count = 6;
+        gl.drawArrays(primitiveType, offset, count);
+    }
+
+
+    // Returns a random integer from 0 to range - 1.
+    function randomInt(range: number) {
+        return Math.floor(Math.random() * range);
+    }
+
+    // Fills the buffer with the values that define a rectangle.
+
+
+    // const primitiveType = gl.TRIANGLES;
+    // const offset = 0;
+    // const count = 6;
+    // gl.drawArrays(primitiveType, offset, count);
 
 </script>
