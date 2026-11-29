@@ -1,0 +1,183 @@
+---
+// Full-screen WebGL2 "digital rain" background.
+// All the animation happens in the fragment shader: every pixel works out
+// which grid cell it is in, whether a falling stream is passing through that
+// cell right now, and which glyph from a texture atlas to show there.
+---
+
+<canvas id="matrix-rain" aria-hidden="true"></canvas>
+
+<style>
+    #matrix-rain {
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        z-index: -1;
+        pointer-events: none;
+        display: block;
+    }
+</style>
+
+<script>
+    import {createShader, createProgram} from "../../scripts/gl";
+
+    const GLYPHS = "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789Z:.=*+-<>¦|";
+    const ATLAS_GRID = 8;        // 8x8 = 64 glyph slots
+    const ATLAS_CELL = 64;       // px per glyph in the atlas texture
+    const CELL_CSS_PX = 18;      // on-screen glyph size in CSS pixels
+
+    const canvas = document.querySelector<HTMLCanvasElement>("#matrix-rain");
+    const gl = canvas?.getContext("webgl2", {premultipliedAlpha: true, antialias: false});
+
+    if (canvas && gl) {
+        start(canvas, gl);
+    }
+
+    function buildAtlas(): HTMLCanvasElement {
+        const c = document.createElement("canvas");
+        c.width = c.height = ATLAS_GRID * ATLAS_CELL;
+        const ctx = c.getContext("2d")!;
+        ctx.fillStyle = "#fff";
+        ctx.font = `${ATLAS_CELL * 0.8}px monospace`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (let i = 0; i < ATLAS_GRID * ATLAS_GRID; i++) {
+            const ch = GLYPHS[i % GLYPHS.length];
+            const x = (i % ATLAS_GRID) * ATLAS_CELL + ATLAS_CELL / 2;
+            const y = Math.floor(i / ATLAS_GRID) * ATLAS_CELL + ATLAS_CELL / 2;
+            // mirror the glyphs horizontally, like the film
+            ctx.save();
+            ctx.translate(x, y);
+            ctx.scale(-1, 1);
+            ctx.fillText(ch, 0, 0);
+            ctx.restore();
+        }
+        return c;
+    }
+
+    function start(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext) {
+        // A single triangle that covers the whole screen, generated from
+        // gl_VertexID so we don't need any vertex buffers at all.
+        const vertexSrc = `#version 300 es
+        void main() {
+            vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+            gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+        }`;
+
+        const fragmentSrc = `#version 300 es
+        precision highp float;
+
+        uniform sampler2D u_atlas;
+        uniform vec2 u_resolution;   // device pixels
+        uniform float u_time;        // seconds
+        uniform float u_cell;        // glyph size in device pixels
+
+        out vec4 outColor;
+
+        const float GRID = ${ATLAS_GRID.toFixed(1)};
+
+        float hash(float n) { return fract(sin(n) * 43758.5453123); }
+        float hash(vec2 p)  { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+
+        // brightness of one stream in this column (0 = nothing here)
+        float stream(float col, float row, float rows, float seed) {
+            float speed = mix(5.0, 16.0, hash(col * 1.7 + seed));   // rows / second
+            float len   = mix(6.0, 28.0, hash(col * 3.1 + seed));   // trail length in rows
+            float cycle = rows + len + mix(0.0, rows, hash(col + seed * 9.0)); // gap between drops
+            float head  = mod(u_time * speed + hash(col * 5.3 + seed) * cycle, cycle);
+            float d = head - row;                 // how far behind the head this cell is
+            if (d < 0.0 || d > len) return 0.0;
+            float b = 1.0 - d / len;
+            return d < 1.0 ? 2.0 : b * b;         // > 1.0 marks the bright leading glyph
+        }
+
+        void main() {
+            // flip so row 0 is the top of the screen
+            vec2 frag  = vec2(gl_FragCoord.x, u_resolution.y - gl_FragCoord.y);
+            vec2 cell  = floor(frag / u_cell);
+            vec2 local = fract(frag / u_cell);
+            float rows = ceil(u_resolution.y / u_cell);
+
+            float b = max(stream(cell.x, cell.y, rows, 0.0),
+                          stream(cell.x, cell.y, rows, 41.0));
+            if (b <= 0.0) { outColor = vec4(0.0); return; }
+
+            // each cell swaps its glyph at its own random rate
+            float rate  = mix(0.5, 4.0, hash(cell + 7.0));
+            float tick  = floor(u_time * rate + hash(cell) * 10.0);
+            float glyph = floor(hash(cell + tick * 13.37) * GRID * GRID);
+
+            vec2 uv = (vec2(mod(glyph, GRID), floor(glyph / GRID)) + local) / GRID;
+            float mask = texture(u_atlas, uv).a;
+
+            // gruvbox green trail, near-white head
+            vec3 green = vec3(0.722, 0.733, 0.149);   // #b8bb26
+            vec3 head  = vec3(0.922, 0.859, 0.698);   // #ebdbb2
+            bool isHead = b > 1.0;
+            vec3 color  = isHead ? head : green;
+            float alpha = mask * (isHead ? 0.55 : b * 0.35);
+
+            outColor = vec4(color * alpha, alpha);   // premultiplied
+        }`;
+
+        const vs = createShader(gl, gl.VERTEX_SHADER, vertexSrc);
+        const fs = createShader(gl, gl.FRAGMENT_SHADER, fragmentSrc);
+        if (!vs || !fs) return;
+        const program = createProgram(gl, vs, fs);
+        if (!program) return;
+
+        const uResolution = gl.getUniformLocation(program, "u_resolution");
+        const uTime = gl.getUniformLocation(program, "u_time");
+        const uCell = gl.getUniformLocation(program, "u_cell");
+        const uAtlas = gl.getUniformLocation(program, "u_atlas");
+
+        // upload the glyph atlas
+        const tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, buildAtlas());
+
+        // an empty VAO is still required to issue a draw call
+        const vao = gl.createVertexArray();
+
+        gl.useProgram(program);
+        gl.bindVertexArray(vao);
+        gl.uniform1i(uAtlas, 0);
+
+        let dpr = 1;
+        function resize() {
+            dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const w = Math.floor(canvas.clientWidth * dpr);
+            const h = Math.floor(canvas.clientHeight * dpr);
+            if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
+            }
+            gl.viewport(0, 0, canvas.width, canvas.height);
+            gl.uniform2f(uResolution, canvas.width, canvas.height);
+            gl.uniform1f(uCell, Math.round(CELL_CSS_PX * dpr));
+        }
+
+        function draw(seconds: number) {
+            gl.uniform1f(uTime, seconds);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+
+        function frame(ms: number) {
+            draw(ms / 1000);
+            requestAnimationFrame(frame);
+        }
+
+        window.addEventListener("resize", resize);
+
+        resize();
+        requestAnimationFrame(frame);
+    }
+</script>
