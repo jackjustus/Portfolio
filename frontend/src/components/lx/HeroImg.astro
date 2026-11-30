@@ -1,15 +1,16 @@
 ---
 import {cdn, lqip, srcset} from "../../scripts/cdn.ts";
-const imgPath = "lx/2026_connection_pointe_easter/HERO.jpeg"
+import {HERO_PATH, HERO_WIDTHS} from "../../data/lx";
+const imgPath = HERO_PATH
 const blur = await lqip(imgPath)
 ---
 
 <!-- 200vh of scroll canvas; the pane inside pins for all of it -->
 <div class="hero">
-  <div class="container">
+  <div class="container" data-curtain-stage>
     <img
         src={cdn(imgPath, 1920)}
-        srcset={srcset(imgPath, [960, 1280, 1920, 2560])}
+        srcset={srcset(imgPath, HERO_WIDTHS)}
         alt="Connection Pointe Easter 2026"
         loading="eager"
         fetchpriority="high"

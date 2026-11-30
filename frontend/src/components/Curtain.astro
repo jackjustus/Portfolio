@@ -1,0 +1,84 @@
+---
+// "Curtain out" page transition, built on the browser's native View
+// Transitions (via Astro's ClientRouter). The outgoing page is captured as a
+// flat image and flown out of frame like a house curtain, with a billowing
+// fabric hem, revealing the new page already live underneath, whose hero
+// settles from a slow push-in. A WebGPU layer (#curtain-fx) adds the stage
+// light spilling from under the hem and, on the revealed photo, a bloom that
+// settles like eyes adjusting and haze drifting through its beams.
+//
+// Opt a link in with `data-curtain` (an image srcset to preload, optional) and
+// `data-curtain-fx` (a same-origin copy of the destination hero for the
+// bloom/haze, optional; see pages/lx/hero-fx.jpg.ts). On the destination, mark the hero's clipping frame
+// with `data-curtain-stage`.
+//
+// Astro disables view-transition animations under prefers-reduced-motion with
+// `::view-transition-*(*) { animation: none !important }`. These selectors
+// name a specific group, which outranks `*`, so the curtain still plays.
+import {curtainCss} from "../scripts/curtainHem";
+const generated = curtainCss();   // keyframes + timing rules (see curtainHem.ts)
+---
+
+<canvas id="curtain-fx" aria-hidden="true" transition:persist="curtain-fx"></canvas>
+
+<Fragment set:html={`<style>${generated}</style>`} />
+
+<style is:global>
+    /* Everything rides in the root snapshot: the captured root always carries
+       the page's full background, unlike a captured <body>. Astro otherwise
+       gives <body> its own group for the default slide. */
+    :root.curtain-out body {
+        view-transition-name: none !important;
+    }
+    :root.curtain-out::view-transition-group(root),
+    :root.curtain-out::view-transition-image-pair(root) {
+        animation: none !important;
+    }
+
+    /* the old page: the curtain, moving and cut to a fabric hem (its
+       animation is generated, see curtainHem.ts) */
+    :root.curtain-out::view-transition-old(root) {
+        z-index: 1;
+        mix-blend-mode: normal;
+    }
+
+    /* the new page sits still behind it, live */
+    :root.curtain-out::view-transition-new(root) {
+        mix-blend-mode: normal;
+        animation: none !important;
+    }
+
+    /* The stage's image (.curtain-settle > img, generated) settles from a slow
+       push-in inside its own clipped frame, not the page snapshot, so nothing
+       outside the photo can show at the edges. */
+
+    /* the light layer: above everything, including the transition itself */
+    #curtain-fx {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        z-index: 2147482000;
+        display: none;
+        pointer-events: none;
+        view-transition-name: curtain-fx;
+        mix-blend-mode: plus-lighter;   /* it is light: add it to the page */
+    }
+    ::view-transition-group(curtain-fx),
+    ::view-transition-new(curtain-fx) {
+        animation: none !important;
+    }
+    /* during the transition the canvas is shown as this snapshot layer, which
+       must add onto the curtain/stage below it the same way */
+    ::view-transition-group(curtain-fx) {
+        mix-blend-mode: plus-lighter;
+    }
+    ::view-transition-old(curtain-fx) {
+        display: none;
+    }
+</style>
+
+<script>
+    import {setupCurtain} from "../scripts/curtain";
+    setupCurtain();
+</script>
