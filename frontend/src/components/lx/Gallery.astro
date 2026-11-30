@@ -175,12 +175,6 @@ const cols = Math.ceil(slots / 3);
         animation: belt-run calc(var(--cols) * 6s) linear infinite;
     }
 
-    @media (prefers-reduced-motion: reduce) {
-        .belt {
-            animation-play-state: paused;
-        }
-    }
-
     /* Rows are 1fr so they fill the reel's real content height even when a
        classic scrollbar eats ~15px of it. Column width is computed from 100vh
        instead, which is what fixes the 2:3 cell aspect. Reusing one variable
