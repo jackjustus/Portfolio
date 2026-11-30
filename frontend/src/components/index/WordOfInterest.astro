@@ -1,7 +1,7 @@
 ---
-const { text, href } = Astro.props;
+const { text, href, wipe } = Astro.props;
 ---
-<a class="word-of-interest" href = {href}>
+<a class="word-of-interest" href = {href} data-wipe={wipe}>
     {text}
 </a>
 <style>

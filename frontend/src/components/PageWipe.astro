@@ -1,0 +1,29 @@
+---
+// Full-screen WebGPU transition overlay. Persisted across ClientRouter swaps
+// so the animation keeps running while the next page is swapped in.
+// Opt a link in with `data-wipe` (optionally `data-wipe="WORD"`).
+---
+
+<canvas id="page-wipe" aria-hidden="true" transition:persist="page-wipe"></canvas>
+
+<style is:global>
+    #page-wipe {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        z-index: 2147483000;
+        display: none;
+        pointer-events: none;
+        view-transition-name: page-wipe;
+    }
+    /* keep the overlay live and on top while the browser cross-fades the page under it */
+    ::view-transition-group(page-wipe) { animation: none; }
+    ::view-transition-old(page-wipe) { display: none; }
+    ::view-transition-new(page-wipe) { animation: none; }
+</style>
+
+<script>
+    import {setupPageWipe} from "../scripts/pageWipe";
+    setupPageWipe();
+</script>

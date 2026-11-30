@@ -27,12 +27,23 @@
     const ATLAS_CELL = 64;       // px per glyph in the atlas texture
     const CELL_CSS_PX = 18;      // on-screen glyph size in CSS pixels
 
-    const canvas = document.querySelector<HTMLCanvasElement>("#matrix-rain");
-    const gl = canvas?.getContext("webgl2", {premultipliedAlpha: true, antialias: false});
+    // With Astro's ClientRouter this module only runs once per session, so
+    // (re)start on every page load and tear down before the page is swapped.
+    let stop: (() => void) | undefined;
 
-    if (canvas && gl) {
-        start(canvas, gl);
-    }
+    document.addEventListener("astro:page-load", () => {
+        stop?.();
+        stop = undefined;
+        const canvas = document.querySelector<HTMLCanvasElement>("#matrix-rain");
+        const gl = canvas?.getContext("webgl2", {premultipliedAlpha: true, antialias: false});
+        if (canvas && gl) {
+            stop = start(canvas, gl);
+        }
+    });
+    document.addEventListener("astro:before-swap", () => {
+        stop?.();
+        stop = undefined;
+    });
 
     function buildAtlas(): HTMLCanvasElement {
         const c = document.createElement("canvas");
@@ -56,7 +67,7 @@
         return c;
     }
 
-    function start(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext) {
+    function start(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext): (() => void) | undefined {
         // A single triangle that covers the whole screen, generated from
         // gl_VertexID so we don't need any vertex buffers at all.
         const vertexSrc = `#version 300 es
@@ -170,14 +181,23 @@
             gl.drawArrays(gl.TRIANGLES, 0, 3);
         }
 
+        let raf = 0;
         function frame(ms: number) {
             draw(ms / 1000);
-            requestAnimationFrame(frame);
+            raf = requestAnimationFrame(frame);
         }
 
         window.addEventListener("resize", resize);
 
         resize();
-        requestAnimationFrame(frame);
+        raf = requestAnimationFrame(frame);
+
+        return () => {
+            cancelAnimationFrame(raf);
+            window.removeEventListener("resize", resize);
+            gl.deleteTexture(tex);
+            gl.deleteVertexArray(vao);
+            gl.deleteProgram(program);
+        };
     }
 </script>
