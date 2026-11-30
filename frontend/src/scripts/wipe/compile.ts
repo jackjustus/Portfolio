@@ -34,6 +34,25 @@ fn h3(x: u32, y: u32, z: u32) -> f32 { return h1(x ^ pcg(y ^ pcg(z + 0x85ebca6bu
 
 fn band(u: U) -> f32 { return 230.0 * u.dpr; }
 
+// u.aux.x: 0 = forward (index -> eng), 1 = reverse (eng -> index)
+fn isReverse(u: U) -> bool { return u.aux.x > 0.5; }
+const COLLAPSE = 0.7;    // s for the reverse heat front to close on its focus
+const BURST_LIFE = 0.8;  // s, longest a reverse burst particle lives (see revealDur)
+const FILL_SPEED = 1.6;  // the reverse rain fill runs this much faster than the drain
+
+// rain clock: the fill (reverse cover) is quicker than the drain
+fn rainTime(u: U, t: f32) -> f32 { return select(t, t * FILL_SPEED, isReverse(u)); }
+
+// is this the heat-front phase? (forward: cover; reverse: reveal)
+fn heatPhase(u: U) -> bool { return (u.phase < 0.5) != isReverse(u); }
+
+// heat front radius at time t of the current phase: expanding when covering
+// forward, collapsing onto the focus when revealing in reverse
+fn frontRadius(u: U, t: f32) -> f32 {
+  if (isReverse(u)) { return radius(u, u.coverDur * max(1.0 - t / COLLAPSE, 0.0)); }
+  return radius(u, t);
+}
+
 // radius of the shockwave front at time t
 fn radius(u: U, t: f32) -> f32 {
   let rEnd = u.maxR * 1.2 + band(u) * 1.3 + u.cell.y * 2.0;
@@ -161,12 +180,12 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   var col: vec3f;
   var a: f32;
 
-  if (u.phase < 0.5) {
+  if (heatPhase(u)) {
     let to = center - u.origin;
     let d = length(to);
     let n = ringNoise(u, atan2(to.y, to.x), u.time);
     let dd = d * (1.0 + 0.3 * (n - 0.5)) + (hc - 0.5) * u.cell.y * 1.6;
-    let l = radius(u, u.time) - dd;
+    let l = frontRadius(u, u.time) - dd;
 
     // chromatic split: each channel sees the front at a slightly different place
     let ca = 14.0 * u.dpr * (1.0 - smoothstep(0.0, band(u) * 0.8, l));
@@ -175,6 +194,33 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let b = shade(l - ca, id, local, hc);
     a = max(r.a, max(g.a, b.a));
     col = vec3f(r.r * r.a, g.g * g.a, b.b * b.a) / max(a, 1e-4);
+    // reverse: once the front has closed, let the heat haze left on the
+    // focus die away instead of being cut when the overlay hides
+    if (isReverse(u)) { a *= 1.0 - smoothstep(COLLAPSE, COLLAPSE + 0.35, u.time); }
+  } else if (isReverse(u)) {
+    // the page fills with code: each column's rain leaves dark cells behind it
+    let base = shade(1e6, id, local, hc);
+    let head = rainHead(u, id.x, rainTime(u, u.time));
+    let ahead = center.y - head;       // > 0: the rain hasn't reached this cell
+    let green = vec3f(0.722, 0.733, 0.149);
+    if (ahead > 0.0) {
+      a = smoothstep(u.cell.y * 3.0, 0.0, ahead) * 0.3;   // glow running ahead
+      col = green;
+    } else {
+      let behind = -ahead;
+      let tick = u32(u.time * mix(6.0, 14.0, hc));
+      let g = glyph(id, local, tick);
+      if (behind < u.cell.y) {
+        col = mix(vec3f(0.922, 0.859, 0.698), vec3f(1.0), g);   // leading glyph
+        a = max(g, 0.25);
+      } else {
+        let trail = rainTrail(u, id.x);
+        let bg = smoothstep(0.0, trail, behind);          // cells settle in behind it
+        let ga = g * pow(max(1.0 - behind / trail, 0.0), 1.6) * 0.9;
+        a = max(bg, ga);
+        col = mix(base.rgb, green, ga / max(a, 1e-4));
+      }
+    }
   } else {
     // fully covered state, then drained column by column as digital rain
     let base = shade(1e6, id, local, hc);
@@ -229,8 +275,10 @@ fn sim(@builtin(global_invocation_id) gid: vec3u) {
   if (p.life == 0.0) {
     // not born yet
     var tb: f32;
-    if (u.phase < 0.5) { tb = sqrt(h2(i, salt)) * u.coverDur * 1.05; }
-    else               { tb = h2(i, salt + 17u) * 1.15; }
+    let fire = heatPhase(u);
+    if (fire && !isReverse(u)) { tb = sqrt(h2(i, salt)) * u.coverDur * 1.05; }
+    else if (fire)             { tb = h2(i, salt + 23u) * COLLAPSE * 0.9; }
+    else                       { tb = h2(i, salt + 17u) * 1.15; }
     if (u.time < tb) { return; }
 
     let r0 = h2(i, salt + 1u);
@@ -240,10 +288,10 @@ fn sim(@builtin(global_invocation_id) gid: vec3u) {
     p.age = 0.0;
     p.spin = (r3 - 0.5) * 30.0;
 
-    if (u.phase < 0.5) {
+    if (fire) {
       let a = r0 * 2.0 * PI;
       let dir = vec2f(cos(a), sin(a));
-      let R = radius(u, tb) * (1.0 + 0.3 * (ringNoise(u, a, tb) - 0.5));
+      let R = frontRadius(u, tb) * (1.0 + 0.3 * (ringNoise(u, a, tb) - 0.5));
       p.pos = u.origin + dir * R;
       let perp = vec2f(-dir.y, dir.x);
       p.vel = (dir * mix(120.0, 1300.0, r1 * r1) + perp * (r2 - 0.5) * 500.0 + vec2f(0.0, -260.0)) * u.dpr;
@@ -251,10 +299,11 @@ fn sim(@builtin(global_invocation_id) gid: vec3u) {
       else if (r3 < 0.82) { p.kind = 1.0; }   // antiquewhite page chunk
       else if (r3 < 0.93) { p.kind = 2.0; }   // black block chunk
       else                { p.kind = 3.0; }   // orange shadow chunk
-      p.life = mix(0.45, 1.3, r2);
+      // the trip back is quick: shorter-lived bursts, so they finish on screen
+      p.life = select(mix(0.45, 1.3, r2), mix(0.35, BURST_LIFE, r2), isReverse(u));
     } else {
       let col = u32(r0 * u.grid.x);
-      let y = rainHead(u, col, tb);
+      let y = rainHead(u, col, rainTime(u, tb));
       p.pos = vec2f((f32(col) + 0.5) * u.cell.x + (r1 - 0.5) * u.cell.x, y);
       p.vel = vec2f((r2 - 0.5) * 140.0, -r1 * 260.0) * u.dpr;
       p.kind = 4.0;                           // green rain spark
@@ -381,7 +430,7 @@ function buildWordMask(text: string, cols: number, rows: number): HTMLCanvasElem
 
     // Each mask pixel is one 1:2 text cell, so draw at 2x height and squash
     // vertically; VGA glyphs are 9x16 at 16px, which keeps the scale crisp.
-    const candidates = [text, text.slice(0, 3)];
+    const candidates = text ? [text, text.split(" ")[0], text.slice(0, 3)] : [];
     for (const word of candidates) {
         // Squashing only stays legible at >=32px (an exact 2:1 downsample of
         // the pixel-doubled font). Below that, draw unsquashed: tall,
@@ -409,7 +458,7 @@ function buildWordMask(text: string, cols: number, rows: number): HTMLCanvasElem
     return c;
 }
 
-export const compile: EffectFactory = async (device, format, ubuf) => {
+const makeCompile = (reverse: boolean): EffectFactory => async (device, format, ubuf) => {
     const {GPUShaderStage, GPUBufferUsage} = gpuConst();
     const tileMod = device.createShaderModule({code: TILES});
     const partMod = device.createShaderModule({code: PARTICLE_SHADER});
@@ -461,13 +510,17 @@ export const compile: EffectFactory = async (device, format, ubuf) => {
     const zeros = new Uint8Array(PARTICLES * 32);
 
     return {
-        coverDur: 0.9,     // until the shockwave owns the screen
-        holdDur: 0.55,     // let the word type in
-        revealDur: 1.45,   // rain drains the screen
-        prepare({W, H, dpr, label}) {
+        // forward: shockwave covers, word types in, rain drains
+        // reverse (quicker, no word): rain fills, heat front collapses onto the focus
+        coverDur: reverse ? 1.0 : 0.9,
+        holdDur: reverse ? 0.05 : 0.55,
+        // both 1.45s: forward, the rain drains; reverse, the front closes at
+        // 0.7s and the last burst (spawned by 0.63s, lives <= 0.8s) fades out
+        revealDur: 1.45,
+        prepare({W, H, dpr, label, link}) {
             const cell: [number, number] = [Math.round(CELL_CSS.x * dpr), Math.round(CELL_CSS.y * dpr)];
             const cols = Math.ceil(W / cell[0]), rows = Math.ceil(H / cell[1]);
-            const wordTex = canvasTexture(device, buildWordMask(label.toUpperCase(), cols, rows));
+            const wordTex = canvasTexture(device, buildWordMask(reverse ? "" : label.toUpperCase(), cols, rows));
             const tileBG = device.createBindGroup({
                 layout: tilePipe.getBindGroupLayout(0),
                 entries: [
@@ -477,9 +530,23 @@ export const compile: EffectFactory = async (device, format, ubuf) => {
                     {binding: 3, resource: wordTex.createView()},
                 ],
             });
+            // reverse: converge on an element of the destination page, found
+            // by the link's data-wipe-focus selector once it has been swapped in
+            const focusSel = reverse ? link.dataset.wipeFocus : undefined;
+            let focusAt: [number, number] = [W / 2, H / 2];
             return {
                 cell,
                 grid: [cols, rows],
+                aux: [reverse ? 1 : 0, 0],
+                get origin(): [number, number] | undefined {
+                    if (!reverse) return undefined;
+                    const el = focusSel ? document.querySelector(focusSel) : null;
+                    if (el) {
+                        const r = el.getBoundingClientRect();
+                        focusAt = [(r.left + r.width / 2) * dpr, (r.top + r.height / 2) * dpr];
+                    }
+                    return focusAt;
+                },
                 reset: () => device.queue.writeBuffer(pbuf, 0, zeros),
                 encode(enc, view) {
                     const cp = enc.beginComputePass();
@@ -503,3 +570,6 @@ export const compile: EffectFactory = async (device, format, ubuf) => {
         },
     };
 };
+
+export const compile = makeCompile(false);
+export const decompile = makeCompile(true);

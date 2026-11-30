@@ -31,5 +31,9 @@ const { title } = Astro.props;
     <slot />
     <PageWipe />
     <Curtain />
+    <script>
+        import {setupHomeKey} from "../scripts/homeKey";
+        setupHomeKey();
+    </script>
 </body>
 </html>

@@ -48,6 +48,8 @@ export interface WipeParams {
 export interface WipeRun {
     cell?: [number, number];
     grid?: [number, number];
+    /** Overrides the click point as the effect's origin (device px). */
+    origin?: [number, number];
     focus?: [number, number];
     aux?: [number, number];
     /** Called at the start of cover (0) and of reveal (1), e.g. to clear particles. */
@@ -199,10 +201,14 @@ async function play(effect: Effect, link: HTMLAnchorElement, clientX: number, cl
         if (!running) return;
         const dt = Math.min((now - last) / 1000, 1 / 30);
         last = now;
+        const o = run.origin ?? [ox, oy];
+        const r = run.origin ? Math.max(
+            Math.hypot(o[0], o[1]), Math.hypot(W - o[0], o[1]),
+            Math.hypot(o[0], H - o[1]), Math.hypot(W - o[0], H - o[1])) : maxR;
         uni.set([
-            W, H, ox, oy,
+            W, H, o[0], o[1],
             ...(run.cell ?? [0, 0]), ...(run.grid ?? [0, 0]), ...(run.focus ?? [W / 2, H / 2]),
-            (now - t0) / 1000, phase, effect.coverDur, dt, dpr, maxR, seed, 1,
+            (now - t0) / 1000, phase, effect.coverDur, dt, dpr, r, seed, 1,
             ...(run.aux ?? [0, 0]),
         ]);
         g.device.queue.writeBuffer(g.ubuf, 0, uni);

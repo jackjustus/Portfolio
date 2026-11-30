@@ -8,7 +8,7 @@ import Competency from "../../components/lx/Competency.astro";
 	<HeroSequence />
 	<section>
 		<h1>
-			jack justus design
+			<a href="/" class="home" data-home data-curtain-in>jack justus design</a>
 		</h1>
 		<hr />
 		<p>
@@ -79,6 +79,14 @@ import Competency from "../../components/lx/Competency.astro";
 	a {
 		color: inherit;
 		font: inherit;
+	}
+	.home {
+		text-decoration: none;
+		transition: color 0.3s ease-in-out;
+	}
+	.home:hover,
+	.home:focus-visible {
+		color: antiquewhite;
 	}
 	hr {
 		border: none;

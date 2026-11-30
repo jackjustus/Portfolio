@@ -4,6 +4,8 @@
 // hem is on any frame, so the light spilling from under it tracks the edge.
 
 export const FLY_DUR = 2.3;          // s
+export const FLY_IN_DUR = FLY_DUR;   // s, curtain in (the trip back); kept as a
+                                     // separate knob, currently the same as the way out
 const SAG_AT = 0.11;                 // fraction of FLY_DUR spent taking the weight
 const SAG = 0.6;                     // % of height it drops first
 const OUT = -58;                     // % of height the sheet itself rises: with the
@@ -128,6 +130,15 @@ export function curtainCss(): string {
 .curtain-settle > img {
   transform-origin: ${SETTLE_ORIGIN[0] * 100}% ${SETTLE_ORIGIN[1] * 100}%;
   animation: curtain-stage-settle ${SETTLE_DUR}s cubic-bezier(${EASE_SETTLE}) both !important;
-}`;
+}
+/* curtain in: the same flight played backwards (timing functions mirror
+   too), so its sag becomes a small settle as it lands */
+:root.curtain-in::view-transition-new(root) {
+  animation: curtain-fly-out ${FLY_IN_DUR}s both reverse, curtain-hem ${FLY_IN_DUR}s linear both reverse !important;
+}
+:root.curtain-in::view-transition-old(root) {
+  animation: curtain-stage-dim ${FLY_IN_DUR}s ease-in both !important;
+}
+@keyframes curtain-stage-dim { to { filter: brightness(0.55); } }`;
     return `${fly}\n@keyframes curtain-hem {\n${frames}\n}\n${settle}\n${rules}`;
 }

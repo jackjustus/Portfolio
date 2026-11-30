@@ -11,7 +11,7 @@
 // (`data-curtain-fx` on the link). If it can't be read they're skipped and the
 // spill uses a plain warm tint.
 
-import {FLY_DUR, SWAGS, SETTLE_ORIGIN, flyOffset, hemKeys, settleScale} from "./curtainHem";
+import {FLY_DUR, FLY_IN_DUR, SWAGS, SETTLE_ORIGIN, flyOffset, hemKeys, settleScale} from "./curtainHem";
 
 const STAGE_FX_DUR = 6;   // s after the curtain starts moving
 
@@ -288,8 +288,9 @@ export function warmFx(link: HTMLAnchorElement) {
     if (link.dataset.curtainFx) loadPhoto(link.dataset.curtainFx);
 }
 
-/** Click: start the light layer (the spill under the hem begins now). */
-export async function startFx(link: HTMLAnchorElement) {
+/** Click: start the light layer (the spill under the hem begins now).
+ *  reverse: the curtain is coming in, so play its flight backwards. */
+export async function startFx(link: HTMLAnchorElement, reverse = false) {
     stopFx();
     clickT = performance.now();
     flyT = settleT = null;
@@ -298,7 +299,7 @@ export async function startFx(link: HTMLAnchorElement) {
     const c = canvas();
     log("start", {webgpu: !!g, canvas: !!c, still: running});
     if (!g || !c || !running) return;
-    photo = link.dataset.curtainFx ? await Promise.race([
+    photo = !reverse && link.dataset.curtainFx ? await Promise.race([
         loadPhoto(link.dataset.curtainFx),
         new Promise<null>((r) => setTimeout(() => r(null), 250)),   // don't hold the spill for it
     ]) : null;
@@ -309,7 +310,7 @@ export async function startFx(link: HTMLAnchorElement) {
     });
     log("photo", photo ? "ready" : "not ready yet", link.dataset.curtainFx);
     bind = rebind(photo?.view ?? g.blank.createView());
-    if (!photo && link.dataset.curtainFx) {
+    if (!reverse && !photo && link.dataset.curtainFx) {
         // arrived late: switch it in for the reveal
         loadPhoto(link.dataset.curtainFx).then((ph) => { if (ph && running) { photo = ph; bind = rebind(ph.view); } });
     }
@@ -328,13 +329,20 @@ export async function startFx(link: HTMLAnchorElement) {
         const now = nowMs;
         if (c.width !== Math.floor(window.innerWidth * dpr)) size();
 
-        const p = flyT === null ? 0 : (now - flyT) / 1000 / FLY_DUR;
-        const stageAge = flyT === null ? -1 : (now - flyT) / 1000;
+        const dur = reverse ? FLY_IN_DUR : FLY_DUR;
+        const t = flyT === null ? 0 : (now - flyT) / 1000 / dur;
+        // curtain in: same motion backwards; it waits off the top until it starts
+        const p = reverse ? (flyT === null ? 1 : 1 - Math.min(t, 1)) : t;
+        const stageAge = reverse || flyT === null ? -1 : (now - flyT) / 1000;
         const clickAge = (now - clickT) / 1000;
+        const landed = reverse && flyT !== null ? (now - flyT) / 1000 - dur : -1;
         const {a, b, f} = hemKeys(p);
 
-        // the seam rides the hem up the screen, fading as it nears the top
-        const glow = smooth(0, 0.3, clickAge) * (1 - smooth(0.6, 0.95, p));
+        // the seam rides the hem up the screen, fading as it nears the top;
+        // coming in, it brightens as the hem descends and dies once it lands
+        const glow = reverse
+            ? (flyT === null ? 0 : smooth(0.05, 0.4, t)) * (1 - smooth(0, 0.6, landed))
+            : smooth(0, 0.3, clickAge) * (1 - smooth(0.6, 0.95, p));
         const bloom = stageAge < 0 ? 0 : 1 - smooth(0, 1.8, stageAge);
         const haze = stageAge < 0 ? 0 : 0.8 * smooth(0.2, 1.0, stageAge) * (1 - smooth(2.8, STAGE_FX_DUR, stageAge));
         const settle = settleT === null ? settleScale(0) : settleScale((now - settleT) / 1000);
@@ -360,8 +368,8 @@ export async function startFx(link: HTMLAnchorElement) {
         rp.end();
         g.device.queue.submit([enc.finish()]);
 
-        const done = stageAge > (photo ? STAGE_FX_DUR : FLY_DUR)   // everything has faded
-            || (flyT === null && clickAge > 6);                    // the transition never started
+        const done = (reverse ? landed > 0.7 : stageAge > (photo ? STAGE_FX_DUR : FLY_DUR))   // everything has faded
+            || (flyT === null && clickAge > 6);                                               // the transition never started
         if (done) { log("done", {curtainMoved: flyT !== null, photo: !!photo}); stopFx(); return; }
         raf = requestAnimationFrame(frame);
     };

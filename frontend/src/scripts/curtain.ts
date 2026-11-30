@@ -7,7 +7,8 @@
 
 import {curtainMoving, stageSettling, startFx, stopFx, warmFx} from "./curtainFx";
 
-const CLASS = "curtain-out";
+type Mode = "curtain-out" | "curtain-in";
+const LINKS = "a[data-curtain], a[data-curtain-in]";
 
 function preload(link: HTMLAnchorElement) {
     const srcset = link.dataset.curtain;
@@ -20,18 +21,18 @@ function preload(link: HTMLAnchorElement) {
 }
 
 export function setupCurtain() {
-    let active = false;
+    let active: Mode | null = null;
     const root = document.documentElement;
 
     const finish = () => {
-        active = false;
-        root.classList.remove(CLASS);
+        if (active) root.classList.remove(active);
+        active = null;
     };
 
     // warm the destination's hero image as soon as the link is a likely click
     for (const type of ["pointerover", "focusin", "touchstart"]) {
         document.addEventListener(type, (ev) => {
-            const link = (ev.target as Element | null)?.closest?.("a[data-curtain]") as HTMLAnchorElement | null;
+            const link = (ev.target as Element | null)?.closest?.(LINKS) as HTMLAnchorElement | null;
             if (link) { preload(link); warmFx(link); }
         }, {passive: true});
     }
@@ -39,13 +40,14 @@ export function setupCurtain() {
     // capture phase: runs before Astro's ClientRouter starts the navigation
     window.addEventListener("click", (ev) => {
         if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-        const link = (ev.target as Element | null)?.closest?.("a[data-curtain]") as HTMLAnchorElement | null;
+        const link = (ev.target as Element | null)?.closest?.(LINKS) as HTMLAnchorElement | null;
         if (!link) return;
         preload(link);
-        active = true;
-        root.classList.add(CLASS);
+        if (active) root.classList.remove(active);
+        active = "curtainIn" in link.dataset ? "curtain-in" : "curtain-out";
+        root.classList.add(active);
         if (import.meta.env.DEV) console.info("[curtain] click", {viewTransitions: "startViewTransition" in document, webgpu: "gpu" in navigator});
-        startFx(link);
+        startFx(link, active === "curtain-in");
     }, {capture: true});
 
     // any other navigation ends the light layer
@@ -67,7 +69,8 @@ export function setupCurtain() {
 
     document.addEventListener("astro:after-swap", () => {
         if (!active) return;
-        root.classList.add(CLASS);
+        root.classList.add(active);
+        if (active === "curtain-in") return;
         stageSettling();
         // start the stage's push-in now, so it is already moving under the curtain
         const stage = document.querySelector<HTMLElement>("[data-curtain-stage]");

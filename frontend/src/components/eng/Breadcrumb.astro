@@ -1,0 +1,58 @@
+---
+// Terminal-style location: ~/eng/website. `~` goes home (with the reverse
+// "decompile" transition, converging on the index page's engineering link);
+// every other segment but the last links to that level.
+const segs = Astro.url.pathname.split("/").filter(Boolean);
+const crumbs = segs.map((name, i) => ({name, href: "/" + segs.slice(0, i + 1).join("/") + "/"}));
+---
+
+<nav class="crumbs" aria-label="Breadcrumb">
+    <a
+        href="/"
+        data-home
+        data-wipe="home"
+        data-wipe-style="decompile"
+        data-wipe-focus='a[data-wipe="ENGINEERING"]'
+        aria-label="Home"
+    >~</a>{crumbs.map((c, i) => (
+        <Fragment>/{i < crumbs.length - 1
+            ? <a href={c.href}>{c.name}</a>
+            : <span aria-current="page">{c.name}</span>}</Fragment>
+    ))}<span class="cursor" aria-hidden="true"></span>
+</nav>
+
+<style>
+    /*noinspection CssUnresolvedCustomProperty*/
+    .crumbs {
+        font-family: var(--font-vga), monospace;
+        -webkit-font-smoothing: none;
+        font-size: 16px;
+        color: #a89984;
+        padding: 1rem 1.5rem 0;
+    }
+    a {
+        color: #ebdbb2;
+        text-decoration: none;
+    }
+    a:hover,
+    a:focus-visible {
+        color: #282828;
+        background: #ebdbb2;
+        outline: none;
+    }
+    [aria-current="page"] {
+        color: #b8bb26;
+    }
+    .cursor {
+        display: inline-block;
+        width: 0.6em;
+        height: 1em;
+        margin-left: 0.15em;
+        vertical-align: -0.15em;
+        background: #ebdbb2;
+        animation: blink 1.06s steps(1) infinite;
+    }
+    @keyframes blink {
+        50% { opacity: 0; }
+    }
+</style>
