@@ -11,6 +11,7 @@
 //   reveal (phase 1, time 0..revealDur)      uncover the new page
 
 import {navigate} from "astro:transitions/client";
+import {browserAnimatedLastTraverse, linkTo} from "../traverse";
 
 /** WGSL uniform block shared by every effect (80 bytes). */
 export const U_STRUCT = /* wgsl */ `
@@ -170,12 +171,23 @@ function waitFor(eventName: string, timeoutMs: number): Promise<boolean> {
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-async function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY: number) {
+/**
+ * Play an effect around a navigation to `link`.
+ *
+ * For a click it navigates itself once the screen is covered. For Back/Forward
+ * (pass the navigation's abort `signal`) Astro is already navigating: the
+ * returned promise resolves once the screen is covered, so Astro's loader can
+ * wait for it, and the reveal follows the swap the same way.
+ */
+function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY: number, traverse?: AbortSignal): Promise<void> {
     const g = gpu;
     const canvas = canvasEl();
-    if (!g || !canvas) { location.href = link.href; return; }
-    busy = true;
     const href = link.href;
+    if (!g || !canvas) {
+        if (!traverse) location.href = href;
+        return Promise.resolve();
+    }
+    busy = true;
     fetch(href).catch(() => {});   // warm the cache while the cover runs
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -219,35 +231,53 @@ async function play(effect: Effect, link: HTMLAnchorElement, clientX: number, cl
     };
     requestAnimationFrame(frame);
 
-    try {
-        await sleep((effect.coverDur + effect.holdDur) * 1000);
+    let markCovered = () => {};
+    const covered = new Promise<void>((r) => (markCovered = r));
 
-        const loaded = waitFor("astro:page-load", 10000);
-        // The overlay already hides the page, so skip the browser's view
-        // transition: its animated page snapshot paints above our canvas
-        // (Astro's body "slide"), which flashes the new page mid-wipe.
-        document.addEventListener("astro:before-swap", (e: any) => {
-            const vt = e.viewTransition;
-            vt?.ready?.catch(() => {});      // skipping rejects these; that's expected
-            vt?.finished?.catch(() => {});
-            vt?.skipTransition();
-        }, {once: true});
-        await navigate(href);
-        if (!(await loaded)) throw new Error("navigation timed out");
+    (async () => {
+        try {
+            await sleep((effect.coverDur + effect.holdDur) * 1000);
 
-        phase = 1;
-        t0 = last = performance.now();
-        run.reset(1);
-        await sleep(effect.revealDur * 1000);
-    } catch (err) {
-        console.warn("[page-wipe]", err);
-        if (location.href !== href) location.href = href;
-    } finally {
-        running = false;
-        canvas.style.display = "none";
-        run.destroy();
-        busy = false;
-    }
+            const loaded = waitFor("astro:page-load", 10000);
+            // The overlay already hides the page, so skip the browser's view
+            // transition: its animated page snapshot paints above our canvas
+            // (Astro's body "slide"), which flashes the new page mid-wipe.
+            document.addEventListener("astro:before-swap", (e: any) => {
+                const vt = e.viewTransition;
+                vt?.ready?.catch(() => {});      // skipping rejects these; that's expected
+                vt?.finished?.catch(() => {});
+                vt?.skipTransition();
+            }, {once: true});
+            markCovered();
+
+            let ok: boolean;
+            if (traverse) {
+                // another navigation can cut in; don't sit covered until the timeout
+                const interrupted = new Promise<boolean>((r) => traverse.addEventListener("abort", () => r(false), {once: true}));
+                ok = traverse.aborted ? false : await Promise.race([loaded, interrupted]);
+            } else {
+                await navigate(href);
+                ok = await loaded;
+            }
+            if (!ok) throw new Error(traverse?.aborted ? "navigation interrupted" : "navigation timed out");
+
+            phase = 1;
+            t0 = last = performance.now();
+            run.reset(1);
+            await sleep(effect.revealDur * 1000);
+        } catch (err) {
+            console.warn("[page-wipe]", err);
+            if (!traverse && location.href !== href) location.href = href;
+        } finally {
+            markCovered();
+            running = false;
+            canvas.style.display = "none";
+            run.destroy();
+            busy = false;
+        }
+    })();
+
+    return covered;
 }
 
 export function registerEffect(name: string, factory: EffectFactory) {
@@ -302,4 +332,20 @@ export function setupPageWipe() {
             navigate(link.href);
         });
     }, {capture: true});
+
+    // Back/Forward: play whatever the link to that page would have played,
+    // unless the browser already animated it (swipe gestures)
+    document.addEventListener("astro:before-preparation", (e: any) => {
+        if (e.navigationType !== "traverse" || busy || !gpu || browserAnimatedLastTraverse()) return;
+        const link = linkTo(e.to, "a[data-wipe]");
+        const effect = link && ready.get(link.dataset.wipeStyle || "compile");
+        if (!link || !effect) return;
+        const r = link.getBoundingClientRect();
+        const covered = play(effect, link, r.left + r.width / 2, r.top + r.height / 2, e.signal);
+        const load = e.loader;
+        e.loader = async () => {
+            await covered;
+            await load();
+        };
+    });
 }
