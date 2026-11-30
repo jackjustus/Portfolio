@@ -316,7 +316,10 @@ fn pvs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
     if (p.kind == 0.0) { rgb = heat(t * 0.55) * 1.4; }
     else               { rgb = mix(vec3f(0.92, 0.86, 0.7), vec3f(0.72, 0.733, 0.149), t); }
     let a = 1.0 - t;
-    color = vec4f(rgb * a, a * 0.25);   // mostly additive
+    // keep it valid premultiplied (rgb <= alpha): out-of-range values are
+    // dropped by some compositors (Metal on macOS) where the canvas is clear
+    let c = min(rgb * a, vec3f(1.0));
+    color = vec4f(c, max(a * 0.25, max(c.r, max(c.g, c.b))));
   } else {
     // tumbling square chunk of the old page
     let size = mix(3.0, 10.0, rnd * rnd) * u.dpr * (1.0 - 0.5 * t);
