@@ -1,25 +1,16 @@
-// WebGPU page transition: "meltdown -> compile".
+// "Meltdown -> compile" (index -> eng).
 //
-// 1. COVER  : a noisy heat shockwave tears out from the click point. Behind
-//             the front, the screen is rasterised into VGA-sized text cells
-//             that flip in white-hot, cool through amber/orange/red and settle
-//             into dark terminal tiles. A compute shader throws sparks and
-//             chunks of the old (antiquewhite / black / orange) page off the
-//             wavefront.
-// 2. HOLD   : the clicked word "types" itself in as giant block letters made of
-//             glyph cells while the next page is swapped in underneath.
-// 3. REVEAL : every column drains away as a falling stream of digital rain,
-//             uncovering the new page.
-//
-// Everything is drawn into one full-screen canvas that is persisted across
-// Astro's ClientRouter swaps so it can keep animating during navigation.
+// COVER  : a noisy heat shockwave tears out from the click point. Behind the
+//          front the screen is rasterised into VGA-sized text cells that flip
+//          in white-hot, cool through amber/orange/red and settle into dark
+//          terminal tiles. A compute shader throws sparks and chunks of the old
+//          (antiquewhite / black / orange) page off the wavefront.
+// HOLD   : the clicked word types itself in as giant block letters.
+// REVEAL : every column drains away as a falling stream of digital rain.
 
-import {navigate} from "astro:transitions/client";
+import {BLEND, U_STRUCT, canvasTexture, checkShader, cssFontFamily, gpuConst, type EffectFactory} from "./core";
 
 const CELL_CSS = {x: 12, y: 24};   // text-cell size in CSS px (VGA 1:2 aspect)
-const COVER_DUR = 0.9;             // s until the shockwave owns the screen
-const HOLD_DUR = 0.55;             // s to let the word type in
-const REVEAL_DUR = 1.45;           // s for the rain to drain the screen
 const PARTICLES = 12288;
 const ATLAS_GRID = 8;
 const ATLAS_CELL = {x: 32, y: 64};
@@ -28,20 +19,7 @@ const GLYPHS = "0123456789ABCDEF<>{}[]()/\\|#$%&*+=-:;!?@~^_.,'\"`XYZKMNRSTW";
 // ---------------------------------------------------------------- WGSL ----
 
 const COMMON = /* wgsl */ `
-struct U {
-  res: vec2f,      // canvas size, device px
-  origin: vec2f,   // click point, device px (top-left origin)
-  cell: vec2f,     // cell size, device px
-  grid: vec2f,     // cols, rows
-  time: f32,       // seconds since phase start
-  phase: f32,      // 0 = cover/hold, 1 = reveal
-  coverDur: f32,
-  dt: f32,
-  dpr: f32,
-  maxR: f32,       // distance from origin to farthest corner
-  seed: f32,
-  wordOn: f32,
-};
+${U_STRUCT}
 
 const PI = 3.14159265;
 
@@ -366,35 +344,7 @@ fn pfs(i: VO) -> @location(0) vec4f {
 }
 `;
 
-// ----------------------------------------------------------- runtime ----
-
-type Gpu = {
-    device: any;
-    ctx: any;
-    format: string;
-    tilePipe: any;
-    simPipe: any;
-    partPipe: any;
-    ubuf: any;
-    pbuf: any;
-    atlasView: any;
-    sampler: any;
-    simBG: any;
-    partBG: any;
-};
-
-let gpu: Gpu | null = null;
-let gpuInit: Promise<Gpu | null> | null = null;
-let busy = false;
-
-function canvasEl(): HTMLCanvasElement | null {
-    return document.getElementById("page-wipe") as HTMLCanvasElement | null;
-}
-
-function vgaFamily(): string {
-    const v = getComputedStyle(document.documentElement).getPropertyValue("--font-vga").trim();
-    return v || "monospace";
-}
+const vgaFamily = () => cssFontFamily("--font-vga", "monospace");
 
 async function buildAtlas(): Promise<HTMLCanvasElement> {
     const family = vgaFamily();
@@ -456,35 +406,12 @@ function buildWordMask(text: string, cols: number, rows: number): HTMLCanvasElem
     return c;
 }
 
-async function initGpu(): Promise<Gpu | null> {
-    const nav = navigator as any;
-    if (!nav.gpu) return null;
-    const {GPUShaderStage, GPUBufferUsage} = globalThis as any;
-    const canvas = canvasEl();
-    if (!canvas) return null;
-    const adapter = await nav.gpu.requestAdapter({powerPreference: "high-performance"});
-    if (!adapter) return null;
-    const device = await adapter.requestDevice();
-    const ctx = canvas.getContext("webgpu") as any;
-    if (!ctx) return null;
-    const format = nav.gpu.getPreferredCanvasFormat();
-    ctx.configure({device, format, alphaMode: "premultiplied"});
-
+export const compile: EffectFactory = async (device, format, ubuf) => {
+    const {GPUShaderStage, GPUBufferUsage} = gpuConst();
     const tileMod = device.createShaderModule({code: TILES});
     const partMod = device.createShaderModule({code: PARTICLE_SHADER});
-    if (import.meta.env.DEV) {
-        for (const [name, mod] of [["tiles", tileMod], ["particles", partMod]] as const) {
-            mod.getCompilationInfo().then((info: any) => {
-                for (const m of info.messages) {
-                    console.warn(`[page-wipe] ${name}:${m.lineNum}:${m.linePos} ${m.type}: ${m.message}`);
-                }
-            });
-        }
-    }
-    const blend = {
-        color: {srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add"},
-        alpha: {srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add"},
-    };
+    checkShader("compile/tiles", tileMod);
+    checkShader("compile/particles", partMod);
 
     const tilePipe = device.createRenderPipeline({
         layout: "auto",
@@ -493,8 +420,7 @@ async function initGpu(): Promise<Gpu | null> {
         primitive: {topology: "triangle-list"},
     });
 
-    // compute and particle render share one explicit layout so that a
-    // single uniform/storage binding set works for both
+    // compute and particle-draw bind the same buffer with different access
     const simLayout = device.createBindGroupLayout({
         entries: [
             {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: "uniform"}},
@@ -514,27 +440,11 @@ async function initGpu(): Promise<Gpu | null> {
     const partPipe = device.createRenderPipeline({
         layout: device.createPipelineLayout({bindGroupLayouts: [drawLayout]}),
         vertex: {module: partMod, entryPoint: "pvs"},
-        fragment: {module: partMod, entryPoint: "pfs", targets: [{format, blend}]},
+        fragment: {module: partMod, entryPoint: "pfs", targets: [{format, blend: BLEND}]},
         primitive: {topology: "triangle-list"},
     });
 
-    const ubuf = device.createBuffer({size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
-    const pbuf = device.createBuffer({
-        size: PARTICLES * 32,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-
-    const {GPUTextureUsage} = globalThis as any;
-    const atlasCanvas = await buildAtlas();
-    const atlasTex = device.createTexture({
-        size: [atlasCanvas.width, atlasCanvas.height],
-        format: "rgba8unorm",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    device.queue.copyExternalImageToTexture(
-        {source: atlasCanvas}, {texture: atlasTex}, [atlasCanvas.width, atlasCanvas.height]);
-    const sampler = device.createSampler({magFilter: "linear", minFilter: "linear"});
-
+    const pbuf = device.createBuffer({size: PARTICLES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
     const simBG = device.createBindGroup({
         layout: simLayout,
         entries: [{binding: 0, resource: {buffer: ubuf}}, {binding: 1, resource: {buffer: pbuf}}],
@@ -543,170 +453,50 @@ async function initGpu(): Promise<Gpu | null> {
         layout: drawLayout,
         entries: [{binding: 0, resource: {buffer: ubuf}}, {binding: 2, resource: {buffer: pbuf}}],
     });
-
-    device.lost.then(() => { gpu = null; gpuInit = null; });
+    const atlasView = canvasTexture(device, await buildAtlas()).createView();
+    const sampler = device.createSampler({magFilter: "linear", minFilter: "linear"});
+    const zeros = new Uint8Array(PARTICLES * 32);
 
     return {
-        device, ctx, format, tilePipe, simPipe, partPipe, ubuf, pbuf,
-        atlasView: atlasTex.createView(), sampler, simBG, partBG,
+        coverDur: 0.9,     // until the shockwave owns the screen
+        holdDur: 0.55,     // let the word type in
+        revealDur: 1.45,   // rain drains the screen
+        prepare({W, H, dpr, label}) {
+            const cell: [number, number] = [Math.round(CELL_CSS.x * dpr), Math.round(CELL_CSS.y * dpr)];
+            const cols = Math.ceil(W / cell[0]), rows = Math.ceil(H / cell[1]);
+            const wordTex = canvasTexture(device, buildWordMask(label.toUpperCase(), cols, rows));
+            const tileBG = device.createBindGroup({
+                layout: tilePipe.getBindGroupLayout(0),
+                entries: [
+                    {binding: 0, resource: {buffer: ubuf}},
+                    {binding: 1, resource: atlasView},
+                    {binding: 2, resource: sampler},
+                    {binding: 3, resource: wordTex.createView()},
+                ],
+            });
+            return {
+                cell,
+                grid: [cols, rows],
+                reset: () => device.queue.writeBuffer(pbuf, 0, zeros),
+                encode(enc, view) {
+                    const cp = enc.beginComputePass();
+                    cp.setPipeline(simPipe);
+                    cp.setBindGroup(0, simBG);
+                    cp.dispatchWorkgroups(Math.ceil(PARTICLES / 64));
+                    cp.end();
+                    const rp = enc.beginRenderPass({
+                        colorAttachments: [{view, clearValue: {r: 0, g: 0, b: 0, a: 0}, loadOp: "clear", storeOp: "store"}],
+                    });
+                    rp.setPipeline(tilePipe);
+                    rp.setBindGroup(0, tileBG);
+                    rp.draw(3);
+                    rp.setPipeline(partPipe);
+                    rp.setBindGroup(0, partBG);
+                    rp.draw(6, PARTICLES);
+                    rp.end();
+                },
+                destroy: () => wordTex.destroy(),
+            };
+        },
     };
-}
-
-function ensureGpu(): Promise<Gpu | null> {
-    if (!gpuInit) {
-        gpuInit = initGpu().then(g => (gpu = g)).catch(err => {
-            console.warn("[page-wipe] WebGPU unavailable:", err);
-            return null;
-        });
-    }
-    return gpuInit;
-}
-
-function waitFor(eventName: string, timeoutMs: number): Promise<boolean> {
-    return new Promise(resolve => {
-        const t = setTimeout(() => resolve(false), timeoutMs);
-        document.addEventListener(eventName, () => { clearTimeout(t); resolve(true); }, {once: true});
-    });
-}
-
-async function play(link: HTMLAnchorElement, clientX: number, clientY: number) {
-    const g = gpu;
-    const canvas = canvasEl();
-    if (!g || !canvas) { location.href = link.href; return; }
-    busy = true;
-    const href = link.href;
-    fetch(href).catch(() => {});   // warm the cache while the wave runs
-
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.style.display = "block";
-    canvas.width = Math.floor(window.innerWidth * dpr);
-    canvas.height = Math.floor(window.innerHeight * dpr);
-    const W = canvas.width, H = canvas.height;
-    const cell = {x: Math.round(CELL_CSS.x * dpr), y: Math.round(CELL_CSS.y * dpr)};
-    const cols = Math.ceil(W / cell.x), rows = Math.ceil(H / cell.y);
-    const ox = clientX * dpr, oy = clientY * dpr;
-    const maxR = Math.max(
-        Math.hypot(ox, oy), Math.hypot(W - ox, oy), Math.hypot(ox, H - oy), Math.hypot(W - ox, H - oy));
-
-    const label = (link.dataset.wipe || link.textContent || "")
-        .replace(/[^a-z0-9 ]/gi, "").trim().toUpperCase() || "GO";
-    const {GPUTextureUsage} = globalThis as any;
-    const wordCanvas = buildWordMask(label, cols, rows);
-    const wordTex = g.device.createTexture({
-        size: [cols, rows],
-        format: "rgba8unorm",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    g.device.queue.copyExternalImageToTexture({source: wordCanvas}, {texture: wordTex}, [cols, rows]);
-    const tileBG = g.device.createBindGroup({
-        layout: g.tilePipe.getBindGroupLayout(0),
-        entries: [
-            {binding: 0, resource: {buffer: g.ubuf}},
-            {binding: 1, resource: g.atlasView},
-            {binding: 2, resource: g.sampler},
-            {binding: 3, resource: wordTex.createView()},
-        ],
-    });
-
-    const seed = Math.random() * 6.28;
-    let phase = 0;
-    let t0 = performance.now();
-    let last = t0;
-    let running = true;
-    const uni = new Float32Array(16);
-    const zeros = new Uint8Array(PARTICLES * 32);
-    g.device.queue.writeBuffer(g.pbuf, 0, zeros);
-
-    const frame = (now: number) => {
-        if (!running) return;
-        const dt = Math.min((now - last) / 1000, 1 / 30);
-        last = now;
-        uni.set([W, H, ox, oy, cell.x, cell.y, cols, rows,
-            (now - t0) / 1000, phase, COVER_DUR, dt, dpr, maxR, seed, 1]);
-        g.device.queue.writeBuffer(g.ubuf, 0, uni);
-
-        const enc = g.device.createCommandEncoder();
-        const cp = enc.beginComputePass();
-        cp.setPipeline(g.simPipe);
-        cp.setBindGroup(0, g.simBG);
-        cp.dispatchWorkgroups(Math.ceil(PARTICLES / 64));
-        cp.end();
-
-        const rp = enc.beginRenderPass({
-            colorAttachments: [{
-                view: g.ctx.getCurrentTexture().createView(),
-                clearValue: {r: 0, g: 0, b: 0, a: 0},
-                loadOp: "clear",
-                storeOp: "store",
-            }],
-        });
-        rp.setPipeline(g.tilePipe);
-        rp.setBindGroup(0, tileBG);
-        rp.draw(3);
-        rp.setPipeline(g.partPipe);
-        rp.setBindGroup(0, g.partBG);
-        rp.draw(6, PARTICLES);
-        rp.end();
-        g.device.queue.submit([enc.finish()]);
-        requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
-
-    const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-    try {
-        await sleep((COVER_DUR + HOLD_DUR) * 1000);
-
-        const loaded = waitFor("astro:page-load", 10000);
-        // The overlay already hides the page, so skip the browser's view
-        // transition: its animated page snapshot paints above our canvas
-        // (Astro's body "slide"), which flashes the new page mid-wipe.
-        document.addEventListener("astro:before-swap", (e: any) => {
-            const vt = e.viewTransition;
-            vt?.ready?.catch(() => {});      // skipping rejects these; that's expected
-            vt?.finished?.catch(() => {});
-            vt?.skipTransition();
-        }, {once: true});
-        await navigate(href);
-        if (!(await loaded)) throw new Error("navigation timed out");
-
-        phase = 1;
-        t0 = last = performance.now();
-        g.device.queue.writeBuffer(g.pbuf, 0, zeros);
-        await sleep(REVEAL_DUR * 1000);
-    } catch (err) {
-        console.warn("[page-wipe]", err);
-        if (location.href !== href) location.href = href;
-    } finally {
-        running = false;
-        canvas.style.display = "none";
-        wordTex.destroy();
-        busy = false;
-    }
-}
-
-export function setupPageWipe() {
-    if (!(navigator as any).gpu) return;
-
-    // warm up as soon as the page is idle so the first click is instant
-    const idle = (window as any).requestIdleCallback ?? ((f: () => void) => setTimeout(f, 200));
-    idle(() => ensureGpu());
-
-    // capture phase so we run before Astro's ClientRouter link handler
-    window.addEventListener("click", (ev) => {
-        if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-        const link = (ev.target as Element | null)?.closest?.("a[data-wipe]") as HTMLAnchorElement | null;
-        if (!link) return;
-        if (busy) { ev.preventDefault(); ev.stopPropagation(); return; }
-        if (!gpu) return;   // not ready (or unsupported): plain navigation
-
-        ev.preventDefault();
-        ev.stopPropagation();
-        let x = ev.clientX, y = ev.clientY;
-        if (x === 0 && y === 0) {   // keyboard activation: start from the link itself
-            const r = link.getBoundingClientRect();
-            x = r.left + r.width / 2;
-            y = r.top + r.height / 2;
-        }
-        play(link, x, y);
-    }, {capture: true});
-}
+};

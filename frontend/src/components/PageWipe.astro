@@ -1,7 +1,8 @@
 ---
 // Full-screen WebGPU transition overlay. Persisted across ClientRouter swaps
 // so the animation keeps running while the next page is swapped in.
-// Opt a link in with `data-wipe` (optionally `data-wipe="WORD"`).
+// Opt a link in with `data-wipe="word"`, and pick an effect with
+// `data-wipe-style` (currently only "compile", the default).
 ---
 
 <canvas id="page-wipe" aria-hidden="true" transition:persist="page-wipe"></canvas>
@@ -24,6 +25,8 @@
 </style>
 
 <script>
-    import {setupPageWipe} from "../scripts/pageWipe";
+    import {registerEffect, setupPageWipe} from "../scripts/wipe/core";
+    import {compile} from "../scripts/wipe/compile";
+    registerEffect("compile", compile);
     setupPageWipe();
 </script>

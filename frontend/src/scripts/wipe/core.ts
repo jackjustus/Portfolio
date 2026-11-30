@@ -1,0 +1,299 @@
+// Shared runtime for full-screen WebGPU page transitions.
+//
+// A link opts in with `data-wipe` (the word to show) and optionally
+// `data-wipe-style` (which effect; defaults to "compile"). The overlay canvas
+// (#page-wipe) is persisted across Astro ClientRouter swaps so an effect can
+// keep animating while the next page is swapped in underneath it.
+//
+// Each effect runs three beats driven by one uniform block:
+//   cover  (phase 0, time 0..coverDur)       take over the screen
+//   hold   (phase 0, time coverDur..+hold)   own the screen; nav happens after
+//   reveal (phase 1, time 0..revealDur)      uncover the new page
+
+import {navigate} from "astro:transitions/client";
+
+/** WGSL uniform block shared by every effect (80 bytes). */
+export const U_STRUCT = /* wgsl */ `
+struct U {
+  res: vec2f,      // canvas size, device px
+  origin: vec2f,   // click point, device px (top-left origin)
+  cell: vec2f,     // effect-defined (compile: text-cell size)
+  grid: vec2f,     // effect-defined (compile: cols, rows)
+  focus: vec2f,    // effect-defined point of interest, device px
+  time: f32,       // seconds since phase start
+  phase: f32,      // 0 = cover/hold, 1 = reveal
+  coverDur: f32,
+  dt: f32,
+  dpr: f32,
+  maxR: f32,       // distance from origin to farthest corner
+  seed: f32,
+  wordOn: f32,
+  aux: vec2f,      // effect-defined
+};`;
+const U_FLOATS = 20;
+
+export interface WipeParams {
+    W: number;
+    H: number;
+    dpr: number;
+    ox: number;          // click point, device px
+    oy: number;
+    maxR: number;
+    label: string;       // word to show
+    link: HTMLAnchorElement;
+}
+
+/** Per-transition resources and the values an effect wants in the uniforms
+ *  (read every frame, so they may be getters). */
+export interface WipeRun {
+    cell?: [number, number];
+    grid?: [number, number];
+    focus?: [number, number];
+    aux?: [number, number];
+    /** Called at the start of cover (0) and of reveal (1), e.g. to clear particles. */
+    reset(phase: 0 | 1): void;
+    /** Record compute work + draw into the canvas texture. */
+    encode(enc: any, view: any): void;
+    destroy(): void;
+}
+
+export interface Effect {
+    coverDur: number;
+    holdDur: number;
+    revealDur: number;
+    prepare(p: WipeParams): WipeRun;
+}
+
+export type EffectFactory = (device: any, format: string, ubuf: any) => Promise<Effect>;
+
+// -------------------------------------------------------------- helpers ----
+
+export const gpuConst = () => globalThis as any as {
+    GPUBufferUsage: any; GPUTextureUsage: any; GPUShaderStage: any;
+};
+
+export function cssFontFamily(variable: string, fallback: string): string {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(variable).trim();
+    return v || fallback;
+}
+
+/** Log WGSL compile errors in dev; otherwise they only surface as "invalid pipeline". */
+export function checkShader(name: string, mod: any) {
+    if (!import.meta.env.DEV) return;
+    mod.getCompilationInfo().then((info: any) => {
+        for (const m of info.messages) {
+            console.warn(`[page-wipe] ${name}:${m.lineNum}:${m.linePos} ${m.type}: ${m.message}`);
+        }
+    });
+}
+
+export function canvasTexture(device: any, source: HTMLCanvasElement) {
+    const {GPUTextureUsage} = gpuConst();
+    const tex = device.createTexture({
+        size: [source.width, source.height],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    device.queue.copyExternalImageToTexture({source}, {texture: tex}, [source.width, source.height]);
+    return tex;
+}
+
+/** Premultiplied "over" blending; output alpha 0 to add light. */
+export const BLEND = {
+    color: {srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add"},
+    alpha: {srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add"},
+};
+
+// -------------------------------------------------------------- runtime ----
+
+const factories = new Map<string, EffectFactory>();
+const effects = new Map<string, Promise<Effect | null>>();
+
+let gpu: { device: any; ctx: any; format: string; ubuf: any } | null = null;
+let gpuInit: Promise<typeof gpu> | null = null;
+let busy = false;
+
+function canvasEl(): HTMLCanvasElement | null {
+    return document.getElementById("page-wipe") as HTMLCanvasElement | null;
+}
+
+async function initGpu() {
+    const nav = navigator as any;
+    if (!nav.gpu) return null;
+    const canvas = canvasEl();
+    if (!canvas) return null;
+    const adapter = await nav.gpu.requestAdapter({powerPreference: "high-performance"});
+    if (!adapter) return null;
+    const device = await adapter.requestDevice();
+    const ctx = canvas.getContext("webgpu") as any;
+    if (!ctx) return null;
+    const format = nav.gpu.getPreferredCanvasFormat();
+    ctx.configure({device, format, alphaMode: "premultiplied"});
+    const {GPUBufferUsage} = gpuConst();
+    const ubuf = device.createBuffer({size: U_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+    device.lost.then(() => { gpu = null; gpuInit = null; effects.clear(); });
+    return {device, ctx, format, ubuf};
+}
+
+function ensureGpu() {
+    if (!gpuInit) {
+        gpuInit = initGpu().then(g => (gpu = g)).catch(err => {
+            console.warn("[page-wipe] WebGPU unavailable:", err);
+            return null;
+        });
+    }
+    return gpuInit;
+}
+
+function ensureEffect(name: string): Promise<Effect | null> {
+    let p = effects.get(name);
+    if (!p) {
+        const factory = factories.get(name);
+        p = ensureGpu().then(g => (g && factory ? factory(g.device, g.format, g.ubuf) : null))
+            .catch(err => { console.warn(`[page-wipe] effect "${name}" failed:`, err); return null; });
+        effects.set(name, p);
+    }
+    return p;
+}
+
+// effects that finished building, for a synchronous check in the click handler
+const ready = new Map<string, Effect>();
+
+function waitFor(eventName: string, timeoutMs: number): Promise<boolean> {
+    return new Promise(resolve => {
+        const t = setTimeout(() => resolve(false), timeoutMs);
+        document.addEventListener(eventName, () => { clearTimeout(t); resolve(true); }, {once: true});
+    });
+}
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+async function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY: number) {
+    const g = gpu;
+    const canvas = canvasEl();
+    if (!g || !canvas) { location.href = link.href; return; }
+    busy = true;
+    const href = link.href;
+    fetch(href).catch(() => {});   // warm the cache while the cover runs
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.style.display = "block";
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    const W = canvas.width, H = canvas.height;
+    const ox = clientX * dpr, oy = clientY * dpr;
+    const maxR = Math.max(
+        Math.hypot(ox, oy), Math.hypot(W - ox, oy), Math.hypot(ox, H - oy), Math.hypot(W - ox, H - oy));
+    const label = (link.dataset.wipe || link.textContent || "").replace(/[^a-z0-9 ]/gi, "").trim() || "GO";
+
+    const run = effect.prepare({W, H, dpr, ox, oy, maxR, label, link});
+    const seed = Math.random() * 6.28;
+    let phase = 0;
+    let t0 = performance.now();
+    let last = t0;
+    let running = true;
+    const uni = new Float32Array(U_FLOATS);
+    run.reset(0);
+
+    const frame = (now: number) => {
+        if (!running) return;
+        const dt = Math.min((now - last) / 1000, 1 / 30);
+        last = now;
+        uni.set([
+            W, H, ox, oy,
+            ...(run.cell ?? [0, 0]), ...(run.grid ?? [0, 0]), ...(run.focus ?? [W / 2, H / 2]),
+            (now - t0) / 1000, phase, effect.coverDur, dt, dpr, maxR, seed, 1,
+            ...(run.aux ?? [0, 0]),
+        ]);
+        g.device.queue.writeBuffer(g.ubuf, 0, uni);
+        const enc = g.device.createCommandEncoder();
+        run.encode(enc, g.ctx.getCurrentTexture().createView());
+        g.device.queue.submit([enc.finish()]);
+        requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+
+    try {
+        await sleep((effect.coverDur + effect.holdDur) * 1000);
+
+        const loaded = waitFor("astro:page-load", 10000);
+        // The overlay already hides the page, so skip the browser's view
+        // transition: its animated page snapshot paints above our canvas
+        // (Astro's body "slide"), which flashes the new page mid-wipe.
+        document.addEventListener("astro:before-swap", (e: any) => {
+            const vt = e.viewTransition;
+            vt?.ready?.catch(() => {});      // skipping rejects these; that's expected
+            vt?.finished?.catch(() => {});
+            vt?.skipTransition();
+        }, {once: true});
+        await navigate(href);
+        if (!(await loaded)) throw new Error("navigation timed out");
+
+        phase = 1;
+        t0 = last = performance.now();
+        run.reset(1);
+        await sleep(effect.revealDur * 1000);
+    } catch (err) {
+        console.warn("[page-wipe]", err);
+        if (location.href !== href) location.href = href;
+    } finally {
+        running = false;
+        canvas.style.display = "none";
+        run.destroy();
+        busy = false;
+    }
+}
+
+export function registerEffect(name: string, factory: EffectFactory) {
+    factories.set(name, factory);
+}
+
+export function setupPageWipe() {
+    if (!(navigator as any).gpu) {
+        console.info("[page-wipe] WebGPU not available in this browser; links navigate normally");
+        return;
+    }
+
+    // build every registered effect once the page is idle so clicks are instant
+    const idle = (window as any).requestIdleCallback ?? ((f: () => void) => setTimeout(f, 200));
+    idle(() => {
+        for (const name of factories.keys()) {
+            ensureEffect(name).then(e => { if (e) ready.set(name, e); });
+        }
+    });
+
+    // capture phase so we run before Astro's ClientRouter link handler
+    window.addEventListener("click", (ev) => {
+        if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        const link = (ev.target as Element | null)?.closest?.("a[data-wipe]") as HTMLAnchorElement | null;
+        if (!link) return;
+        if (busy) { ev.preventDefault(); ev.stopPropagation(); return; }
+        const name = link.dataset.wipeStyle || "compile";
+        if (!factories.has(name)) {
+            console.warn(`[page-wipe] no effect named "${name}"; navigating normally`);
+            return;
+        }
+
+        ev.preventDefault();
+        ev.stopPropagation();
+        let x = ev.clientX, y = ev.clientY;
+        if (x === 0 && y === 0) {   // keyboard activation: start from the link itself
+            const r = link.getBoundingClientRect();
+            x = r.left + r.width / 2;
+            y = r.top + r.height / 2;
+        }
+        const effect = ready.get(name);
+        if (gpu && effect) { play(effect, link, x, y); return; }
+
+        // Still building (fast click after load) or unavailable: wait briefly,
+        // then either play or fall back to a plain navigation, and say which.
+        busy = true;
+        const timeout = sleep(1500).then(() => null);
+        Promise.race([ensureEffect(name), timeout]).then(e => {
+            busy = false;
+            if (e && gpu) { ready.set(name, e); play(e, link, x, y); return; }
+            console.warn(`[page-wipe] effect "${name}" ${e === null ? "unavailable or still building" : "failed"}; navigating normally`);
+            navigate(link.href);
+        });
+    }, {capture: true});
+}
