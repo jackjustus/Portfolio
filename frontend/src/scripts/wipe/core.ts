@@ -120,21 +120,38 @@ function canvasEl(): HTMLCanvasElement | null {
     return document.getElementById("page-wipe") as HTMLCanvasElement | null;
 }
 
+let deviceInit: Promise<any | null> | null = null;
+
+/** The one GPUDevice every WebGPU effect on the site shares (default power
+ *  preference: asking for "high-performance" keeps a laptop's discrete GPU
+ *  awake for the life of the tab). */
+export function sharedDevice(): Promise<any | null> {
+    deviceInit ??= (async () => {
+        const nav = navigator as any;
+        if (!nav.gpu) return null;
+        const adapter = await nav.gpu.requestAdapter();
+        if (!adapter) return null;
+        const device = await adapter.requestDevice();
+        device.lost.then(() => { deviceInit = null; });
+        return device;
+    })().catch((err) => { console.warn("[page-wipe] WebGPU unavailable:", err); return null; });
+    return deviceInit;
+}
+
 async function initGpu() {
     const nav = navigator as any;
     if (!nav.gpu) return null;
     const canvas = canvasEl();
     if (!canvas) return null;
-    const adapter = await nav.gpu.requestAdapter({powerPreference: "high-performance"});
-    if (!adapter) return null;
-    const device = await adapter.requestDevice();
+    const device = await sharedDevice();
+    if (!device) return null;
     const ctx = canvas.getContext("webgpu") as any;
     if (!ctx) return null;
     const format = nav.gpu.getPreferredCanvasFormat();
     ctx.configure({device, format, alphaMode: "premultiplied"});
     const {GPUBufferUsage} = gpuConst();
     const ubuf = device.createBuffer({size: U_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
-    device.lost.then(() => { gpu = null; gpuInit = null; effects.clear(); });
+    device.lost.then(() => { gpu = null; gpuInit = null; effects.clear(); ready.clear(); });
     return {device, ctx, format, ubuf};
 }
 
@@ -164,12 +181,28 @@ const ready = new Map<string, Effect>();
 
 function waitFor(eventName: string, timeoutMs: number): Promise<boolean> {
     return new Promise(resolve => {
-        const t = setTimeout(() => resolve(false), timeoutMs);
-        document.addEventListener(eventName, () => { clearTimeout(t); resolve(true); }, {once: true});
+        const done = () => { clearTimeout(t); resolve(true); };
+        const t = setTimeout(() => { document.removeEventListener(eventName, done); resolve(false); }, timeoutMs);
+        document.addEventListener(eventName, done, {once: true});
     });
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+function skipViewTransition(e: any) {
+    const vt = e.viewTransition;
+    vt?.ready?.catch(() => {});      // skipping rejects these; that's expected
+    vt?.finished?.catch(() => {});
+    vt?.skipTransition();
+}
+
+/** Is a WebGPU transition on screen right now? */
+export const wipeBusy = () => busy;
+
+let reveal: { at: number; style: string } | null = null;
+/** When the latest transition started uncovering its destination (performance.now()
+ *  ms) and which effect it was; lets the destination continue its animation. */
+export const lastReveal = () => reveal;
 
 /**
  * Play an effect around a navigation to `link`.
@@ -188,7 +221,11 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
         return Promise.resolve();
     }
     busy = true;
-    fetch(href).catch(() => {});   // warm the cache while the cover runs
+    // the covered page can't be seen, so it mustn't take clicks or focus either
+    // (a second click on a hidden link would start a competing navigation)
+    const hiddenPage = [...document.body.children].filter(
+        (el): el is HTMLElement => el instanceof HTMLElement && el !== canvas && !el.contains(canvas));
+    for (const el of hiddenPage) el.inert = true;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.style.display = "block";
@@ -242,12 +279,9 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
             // The overlay already hides the page, so skip the browser's view
             // transition: its animated page snapshot paints above our canvas
             // (Astro's body "slide"), which flashes the new page mid-wipe.
-            document.addEventListener("astro:before-swap", (e: any) => {
-                const vt = e.viewTransition;
-                vt?.ready?.catch(() => {});      // skipping rejects these; that's expected
-                vt?.finished?.catch(() => {});
-                vt?.skipTransition();
-            }, {once: true});
+            // Removed in `finally` so an interrupted run can't skip the next,
+            // unrelated navigation's transition.
+            document.addEventListener("astro:before-swap", skipViewTransition, {once: true});
             markCovered();
 
             let ok: boolean;
@@ -263,6 +297,7 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
 
             phase = 1;
             t0 = last = performance.now();
+            reveal = {at: t0, style: link.dataset.wipeStyle || "compile"};
             run.reset(1);
             await sleep(effect.revealDur * 1000);
         } catch (err) {
@@ -270,8 +305,11 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
             if (!traverse && location.href !== href) location.href = href;
         } finally {
             markCovered();
+            document.removeEventListener("astro:before-swap", skipViewTransition);
+            for (const el of hiddenPage) el.inert = false;   // only matters if we never left the page
             running = false;
             canvas.style.display = "none";
+            canvas.width = canvas.height = 1;              // release the full-screen backing store
             run.destroy();
             busy = false;
         }
@@ -290,20 +328,33 @@ export function setupPageWipe() {
         return;
     }
 
-    // build every registered effect once the page is idle so clicks are instant
+    // Build only the effects the current page's links use: at idle (so Esc and
+    // Back/Forward find them ready too) and on any sign of intent. Pages
+    // without such links never create a GPU device for this.
+    const warm = (name: string) => {
+        if (!factories.has(name) || ready.has(name)) return;
+        ensureEffect(name).then(e => { if (e) ready.set(name, e); });
+    };
+    const styleOf = (a: HTMLAnchorElement) => a.dataset.wipeStyle || "compile";
     const idle = (window as any).requestIdleCallback ?? ((f: () => void) => setTimeout(f, 200));
-    idle(() => {
-        for (const name of factories.keys()) {
-            ensureEffect(name).then(e => { if (e) ready.set(name, e); });
-        }
-    });
+    const warmPage = () => idle(() => document.querySelectorAll<HTMLAnchorElement>("a[data-wipe]").forEach(a => warm(styleOf(a))));
+    warmPage();
+    document.addEventListener("astro:page-load", warmPage);
+    for (const type of ["pointerover", "focusin", "touchstart"]) {
+        document.addEventListener(type, (ev) => {
+            const link = (ev.target as Element | null)?.closest?.("a[data-wipe]") as HTMLAnchorElement | null;
+            if (link) warm(styleOf(link));
+        }, {passive: true});
+    }
 
     // capture phase so we run before Astro's ClientRouter link handler
     window.addEventListener("click", (ev) => {
         if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
         const link = (ev.target as Element | null)?.closest?.("a[data-wipe]") as HTMLAnchorElement | null;
         if (!link) return;
-        if (busy) { ev.preventDefault(); ev.stopPropagation(); return; }
+        // already transitioning (this, or a curtain): don't start a competing navigation
+        const curtain = /\bcurtain-(out|in)\b/.test(document.documentElement.className);
+        if (busy || curtain) { ev.preventDefault(); ev.stopPropagation(); return; }
         const name = link.dataset.wipeStyle || "compile";
         if (!factories.has(name)) {
             console.warn(`[page-wipe] no effect named "${name}"; navigating normally`);
@@ -321,10 +372,11 @@ export function setupPageWipe() {
         const effect = ready.get(name);
         if (gpu && effect) { play(effect, link, x, y); return; }
 
-        // Still building (fast click after load) or unavailable: wait briefly,
-        // then either play or fall back to a plain navigation, and say which.
+        // Still building (very fast click after load) or unavailable: give it a
+        // moment, then play or fall back to a plain navigation rather than
+        // leave the click hanging with no feedback.
         busy = true;
-        const timeout = sleep(1500).then(() => null);
+        const timeout = sleep(300).then(() => null);
         Promise.race([ensureEffect(name), timeout]).then(e => {
             busy = false;
             if (e && gpu) { ready.set(name, e); play(e, link, x, y); return; }

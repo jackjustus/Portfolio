@@ -11,9 +11,11 @@
 // (`data-curtain-fx` on the link). If it can't be read they're skipped and the
 // spill uses a plain warm tint.
 
+import {sharedDevice} from "./wipe/core";
 import {FLY_DUR, FLY_IN_DUR, SWAGS, SETTLE_ORIGIN, flyOffset, hemKeys, settleScale} from "./curtainHem";
 
 const STAGE_FX_DUR = 6;   // s after the curtain starts moving
+const MAX_DPR = 1.5;      // it's soft light; full 2x density isn't worth the fill
 
 const log = (...a: unknown[]) => { if (import.meta.env.DEV) console.info("[curtain-fx]", ...a); };
 
@@ -106,16 +108,19 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   }
 
   // on the uncovered photo: bloom that settles, and haze in its light
-  if (u.hasPhoto > 0.5 && stage > 0.0 && (u.bloom > 0.0 || u.haze > 0.0)) {
+  if (u.hasPhoto > 0.5 && stage > 0.0 && (u.bloom > 0.001 || u.haze > 0.001)) {
     let uv = photoUV(p);
-    let bloom = lightAt(uv, 1.5) * 0.5 + lightAt(uv, 3.0) * 0.8;
-    col += bloom * u.bloom * stage;
-
-    let L = lightAt(uv, 5.0) * 1.2 + lightAt(uv, 3.5) * 0.4;
-    let n = fbm(p / (u.dpr * 240.0) + vec2f(u.time * 0.035, -u.time * 0.05)) * 0.65
-          + fbm(p / (u.dpr * 95.0) - vec2f(u.time * 0.06, u.time * 0.015)) * 0.45;
-    let wisp = smoothstep(0.38, 0.9, n);
-    col += L * wisp * u.haze * stage * 1.8;
+    if (u.bloom > 0.001) {
+      let bloom = lightAt(uv, 1.5) * 0.5 + lightAt(uv, 3.0) * 0.8;
+      col += bloom * u.bloom * stage;
+    }
+    if (u.haze > 0.001) {   // the noise is the expensive part: skip it when there's no haze
+      let L = lightAt(uv, 5.0) * 1.2 + lightAt(uv, 3.5) * 0.4;
+      let n = fbm(p / (u.dpr * 240.0) + vec2f(u.time * 0.035, -u.time * 0.05)) * 0.65
+            + fbm(p / (u.dpr * 95.0) - vec2f(u.time * 0.06, u.time * 0.015)) * 0.45;
+      let wisp = smoothstep(0.38, 0.9, n);
+      col += L * wisp * u.haze * stage * 1.8;
+    }
   }
 
   // Valid premultiplied output (rgb <= alpha); the canvas is composited with
@@ -185,9 +190,8 @@ function initGpu(): Promise<Gpu | null> {
         const nav = navigator as any;
         const c = canvas();
         if (!nav.gpu || !c) return null;
-        const adapter = await nav.gpu.requestAdapter();
-        if (!adapter) return null;
-        const device = await adapter.requestDevice();
+        const device = await sharedDevice();   // one device for every effect on the site
+        if (!device) return null;
         const ctx = c.getContext("webgpu") as any;
         const format = nav.gpu.getPreferredCanvasFormat();
         ctx.configure({device, format, alphaMode: "premultiplied"});
@@ -221,7 +225,9 @@ function initGpu(): Promise<Gpu | null> {
         const sampler = device.createSampler({magFilter: "linear", minFilter: "linear", mipmapFilter: "linear"});
         const blank = device.createTexture({size: [1, 1], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING});
         device.lost.then((info: any) => { log("device lost:", info?.message); gpu = null; photos.clear(); });
-        device.addEventListener?.("uncapturederror", (e: any) => console.warn("[curtain-fx] GPU error:", e.error?.message));
+        if (import.meta.env.DEV) {
+            device.addEventListener?.("uncapturederror", (e: any) => console.warn("[curtain-fx] GPU error:", e.error?.message));
+        }
         return {device, ctx, pipe, prep: {extract: prepPipe("extract"), down: prepPipe("down")}, ubuf, sampler, blank};
     })().catch((err) => { console.warn("[curtain-fx] WebGPU unavailable:", err); return null; });
     return gpu;
@@ -315,7 +321,7 @@ export async function startFx(link: HTMLAnchorElement, reverse = false) {
         loadPhoto(link.dataset.curtainFx).then((ph) => { if (ph && running) { photo = ph; bind = rebind(ph.view); } });
     }
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
     c.style.display = "block";
     const size = () => {
         c.width = Math.floor(window.innerWidth * dpr);
@@ -368,7 +374,12 @@ export async function startFx(link: HTMLAnchorElement, reverse = false) {
         rp.end();
         g.device.queue.submit([enc.finish()]);
 
+        // once the curtain is gone, stop as soon as nothing is visible (faded,
+        // or scrolled away) rather than running the full haze time
+        const flown = flyT !== null && (reverse ? landed > 0 : t >= 1);
+        const invisible = fade * Math.max(glow, bloom, haze) < 0.003;
         const done = (reverse ? landed > 0.7 : stageAge > (photo ? STAGE_FX_DUR : FLY_DUR))   // everything has faded
+            || (flown && invisible)
             || (flyT === null && clickAge > 6);                                               // the transition never started
         if (done) { log("done", {curtainMoved: flyT !== null, photo: !!photo}); stopFx(); return; }
         raf = requestAnimationFrame(frame);
@@ -391,5 +402,7 @@ export function stopFx() {
     running = false;
     cancelAnimationFrame(raf);
     const c = canvas();
-    if (c) c.style.display = "none";
+    if (!c) return;
+    c.style.display = "none";
+    c.width = c.height = 1;   // release the full-screen backing store
 }

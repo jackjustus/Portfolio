@@ -87,8 +87,31 @@ const cols = Math.ceil(slots / 3);
         </div>
     </div>
     {Astro.slots.has('default') && <div class="title-card"><slot /></div>}
+    <!-- WCAG 2.2.2 (Pause, Stop, Hide): moving content needs a way to stop it -->
+    <button class="belt-toggle" type="button" aria-pressed="false" aria-label="Pause gallery" data-belt-toggle>
+        <svg class="icon-pause" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="3" y="2" width="3.5" height="12" fill="currentColor"/>
+            <rect x="9.5" y="2" width="3.5" height="12" fill="currentColor"/>
+        </svg>
+        <svg class="icon-play" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M4 2 L14 8 L4 14 Z" fill="currentColor"/>
+        </svg>
+    </button>
 </section>
 </div>
+
+<script>
+    // one delegated listener survives ClientRouter swaps; the state lives on the
+    // button itself, so a fresh page starts playing again
+    document.addEventListener("click", (ev) => {
+        const btn = (ev.target as Element | null)?.closest?.("[data-belt-toggle]") as HTMLButtonElement | null;
+        if (!btn) return;
+        const paused = btn.getAttribute("aria-pressed") !== "true";
+        btn.setAttribute("aria-pressed", String(paused));
+        btn.setAttribute("aria-label", paused ? "Play gallery" : "Pause gallery");
+        btn.closest(".stage")?.querySelector(".belt")?.classList.toggle("paused", paused);
+    });
+</script>
 
 <style>
     /* The surface that will pin. `.reel` and `.title-card` stack in one grid
@@ -173,6 +196,45 @@ const cols = Math.ceil(slots / 3);
         width: max-content;
         height: 100%;
         animation: belt-run calc(var(--cols) * 6s) linear infinite;
+    }
+
+    .belt.paused {
+        animation-play-state: paused;
+    }
+
+    .belt-toggle {
+        grid-area: stack;
+        align-self: end;
+        justify-self: end;
+        z-index: 2;
+        margin: 1.25rem;
+        width: 2.5rem;
+        height: 2.5rem;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        border: 1px solid rgb(250 235 215 / 0.45);
+        background: rgb(15 15 15 / 0.55);
+        color: antiquewhite;
+        cursor: pointer;
+        opacity: 0.7;
+        transition: opacity 0.2s ease, border-color 0.2s ease;
+    }
+
+    .belt-toggle:hover,
+    .belt-toggle:focus-visible {
+        opacity: 1;
+        border-color: antiquewhite;
+        outline: none;
+    }
+
+    .belt-toggle .icon-play,
+    .belt-toggle[aria-pressed="true"] .icon-pause {
+        display: none;
+    }
+
+    .belt-toggle[aria-pressed="true"] .icon-play {
+        display: block;
     }
 
     /* Rows are 1fr so they fill the reel's real content height even when a

@@ -10,7 +10,7 @@
 
 import {BLEND, U_STRUCT, canvasTexture, checkShader, cssFontFamily, gpuConst, type EffectFactory} from "./core";
 
-const CELL_CSS = {x: 12, y: 24};   // text-cell size in CSS px (VGA 1:2 aspect)
+export const CELL_CSS = {x: 12, y: 24};   // text-cell size in CSS px (VGA 1:2 aspect)
 const PARTICLES = 12288;
 const ATLAS_GRID = 8;
 const ATLAS_CELL = {x: 32, y: 64};
@@ -18,11 +18,10 @@ const GLYPHS = "0123456789ABCDEF<>{}[]()/\\|#$%&*+=-:;!?@~^_.,'\"`XYZKMNRSTW";
 
 // ---------------------------------------------------------------- WGSL ----
 
-const COMMON = /* wgsl */ `
-${U_STRUCT}
-
-const PI = 3.14159265;
-
+// Shared with the eng page's background rain (matrixRain.ts) so its first
+// streams are exactly the ones this transition drains away with: same
+// hashes, same stream timing, same glyph per cell per tick.
+export const RAIN_WGSL = /* wgsl */ `
 fn pcg(v: u32) -> u32 {
   let s = v * 747796405u + 2891336453u;
   let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
@@ -31,6 +30,41 @@ fn pcg(v: u32) -> u32 {
 fn h1(x: u32) -> f32 { return f32(pcg(x)) / 4294967295.0; }
 fn h2(x: u32, y: u32) -> f32 { return h1(x ^ pcg(y + 0x9e3779b9u)); }
 fn h3(x: u32, y: u32, z: u32) -> f32 { return h1(x ^ pcg(y ^ pcg(z + 0x85ebca6bu))); }
+
+// y of a rain stream's head for a column, t seconds into the drain/fill
+fn rainHeadAt(col: u32, t: f32, resY: f32) -> f32 {
+  let delay = h1(col * 7u + 11u) * 0.38 + h1(col / 6u + 99u) * 0.12;
+  let speed = mix(1.25, 2.4, h1(col * 13u + 5u)) * resY;
+  return (t - delay) * speed;
+}
+fn rainTrailAt(col: u32, cellY: f32) -> f32 {
+  return mix(5.0, 15.0, h1(col * 29u + 3u)) * cellY;
+}
+`;
+
+/** Needs \`atlas\` (texture_2d) and \`samp\` (sampler) declared by the module. */
+export const GLYPH_WGSL = /* wgsl */ `
+fn glyph(id: vec2u, local: vec2f, tick: u32) -> f32 {
+  let g = pcg((id.x * 73856093u) ^ (id.y * 19349663u) ^ (tick * 83492791u)) % 64u;
+  let l = mix(vec2f(0.06, 0.04), vec2f(0.94, 0.96), clamp(local, vec2f(0.0), vec2f(1.0)));
+  let uv = (vec2f(f32(g % 8u), f32(g / 8u)) + l) / 8.0;
+  return textureSampleLevel(atlas, samp, uv, 0.0).a;
+}
+`;
+
+/** Text-cell size in CSS px exactly as the overlay rasterises it (it rounds
+ *  to whole device pixels at its own DPR), so other layers line up with it. */
+export function rainCellCss() {
+    const d = Math.min(window.devicePixelRatio || 1, 2);
+    return {x: Math.round(CELL_CSS.x * d) / d, y: Math.round(CELL_CSS.y * d) / d};
+}
+
+const COMMON = /* wgsl */ `
+${U_STRUCT}
+
+const PI = 3.14159265;
+
+${RAIN_WGSL}
 
 fn band(u: U) -> f32 { return 230.0 * u.dpr; }
 
@@ -86,14 +120,8 @@ fn heat(e: f32) -> vec3f {
 }
 
 // y (device px) of the rain head for a column during reveal
-fn rainHead(u: U, col: u32, t: f32) -> f32 {
-  let delay = h1(col * 7u + 11u) * 0.38 + h1(col / 6u + 99u) * 0.12;
-  let speed = mix(1.25, 2.4, h1(col * 13u + 5u)) * u.res.y;
-  return (t - delay) * speed;
-}
-fn rainTrail(u: U, col: u32) -> f32 {
-  return mix(5.0, 15.0, h1(col * 29u + 3u)) * u.cell.y;
-}
+fn rainHead(u: U, col: u32, t: f32) -> f32 { return rainHeadAt(col, t, u.res.y); }
+fn rainTrail(u: U, col: u32) -> f32 { return rainTrailAt(col, u.cell.y); }
 `;
 
 const TILES = /* wgsl */ `
@@ -109,12 +137,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn glyph(id: vec2u, local: vec2f, tick: u32) -> f32 {
-  let g = pcg((id.x * 73856093u) ^ (id.y * 19349663u) ^ (tick * 83492791u)) % 64u;
-  let l = mix(vec2f(0.06, 0.04), vec2f(0.94, 0.96), clamp(local, vec2f(0.0), vec2f(1.0)));
-  let uv = (vec2f(f32(g % 8u), f32(g / 8u)) + l) / 8.0;
-  return textureSampleLevel(atlas, samp, uv, 0.0).a;
-}
+${GLYPH_WGSL}
 
 fn isWord(id: vec2u) -> f32 {
   if (u.wordOn < 0.5) { return 0.0; }
@@ -189,11 +212,17 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 
     // chromatic split: each channel sees the front at a slightly different place
     let ca = 14.0 * u.dpr * (1.0 - smoothstep(0.0, band(u) * 0.8, l));
-    let r = shade(l + ca, id, local, hc);
     let g = shade(l, id, local, hc);
-    let b = shade(l - ca, id, local, hc);
-    a = max(r.a, max(g.a, b.a));
-    col = vec3f(r.r * r.a, g.g * g.a, b.b * b.a) / max(a, 1e-4);
+    if (ca > 0.5 * u.dpr) {
+      // only near the front do the channels differ; elsewhere one shade is enough
+      let r = shade(l + ca, id, local, hc);
+      let b = shade(l - ca, id, local, hc);
+      a = max(r.a, max(g.a, b.a));
+      col = vec3f(r.r * r.a, g.g * g.a, b.b * b.a) / max(a, 1e-4);
+    } else {
+      a = g.a;
+      col = g.rgb;
+    }
     // reverse: once the front has closed, let the heat haze left on the
     // focus die away instead of being cut when the overlay hides
     if (isReverse(u)) { a *= 1.0 - smoothstep(COLLAPSE, COLLAPSE + 0.35, u.time); }
@@ -398,7 +427,13 @@ fn pfs(i: VO) -> @location(0) vec4f {
 
 const vgaFamily = () => cssFontFamily("--font-vga", "monospace");
 
-async function buildAtlas(): Promise<HTMLCanvasElement> {
+let atlasCanvas: Promise<HTMLCanvasElement> | null = null;
+/** The VGA glyph atlas (built once; the background rain uses it too). */
+export function buildAtlas(): Promise<HTMLCanvasElement> {
+    return (atlasCanvas ??= renderAtlas());
+}
+
+async function renderAtlas(): Promise<HTMLCanvasElement> {
     const family = vgaFamily();
     try {
         await document.fonts.load(`${ATLAS_CELL.y}px ${family}`);
@@ -458,7 +493,8 @@ function buildWordMask(text: string, cols: number, rows: number): HTMLCanvasElem
     return c;
 }
 
-const makeCompile = (reverse: boolean): EffectFactory => async (device, format, ubuf) => {
+/** GPU resources both directions share; built once per device. */
+async function buildShared(device: any, format: string, ubuf: any) {
     const {GPUShaderStage, GPUBufferUsage} = gpuConst();
     const tileMod = device.createShaderModule({code: TILES});
     const partMod = device.createShaderModule({code: PARTICLE_SHADER});
@@ -496,6 +532,8 @@ const makeCompile = (reverse: boolean): EffectFactory => async (device, format, 
         primitive: {topology: "triangle-list"},
     });
 
+    // only one transition runs at a time (core's busy flag), so one particle
+    // buffer serves both directions
     const pbuf = device.createBuffer({size: PARTICLES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
     const simBG = device.createBindGroup({
         layout: simLayout,
@@ -507,7 +545,20 @@ const makeCompile = (reverse: boolean): EffectFactory => async (device, format, 
     });
     const atlasView = canvasTexture(device, await buildAtlas()).createView();
     const sampler = device.createSampler({magFilter: "linear", minFilter: "linear"});
-    const zeros = new Uint8Array(PARTICLES * 32);
+    const clearParticles = () => {
+        const enc = device.createCommandEncoder();
+        enc.clearBuffer(pbuf);
+        device.queue.submit([enc.finish()]);
+    };
+    return {tilePipe, simPipe, partPipe, simBG, partBG, atlasView, sampler, clearParticles};
+}
+
+const shared = new WeakMap<object, ReturnType<typeof buildShared>>();
+
+const makeCompile = (reverse: boolean): EffectFactory => async (device, format, ubuf) => {
+    let built = shared.get(device);
+    if (!built) shared.set(device, (built = buildShared(device, format, ubuf)));
+    const {tilePipe, simPipe, partPipe, simBG, partBG, atlasView, sampler, clearParticles} = await built;
 
     return {
         // forward: shockwave covers, word types in, rain drains
@@ -547,7 +598,7 @@ const makeCompile = (reverse: boolean): EffectFactory => async (device, format, 
                     }
                     return focusAt;
                 },
-                reset: () => device.queue.writeBuffer(pbuf, 0, zeros),
+                reset: clearParticles,
                 encode(enc, view) {
                     const cp = enc.beginComputePass();
                     cp.setPipeline(simPipe);

@@ -1,8 +1,11 @@
 ---
-// Full-screen WebGL2 "digital rain" background.
-// All the animation happens in the fragment shader: every pixel works out
-// which grid cell it is in, whether a falling stream is passing through that
-// cell right now, and which glyph from a texture atlas to show there.
+// Full-screen "digital rain" background.
+// WebGPU (scripts/matrixRain.ts) where available: drawn in the compile
+// transition's style and continuing its streams, so arriving from the index
+// page the transition's rain carries straight on behind the page. Otherwise
+// the WebGL2 version below. Either way all the animation happens in a
+// fragment shader: every pixel works out which grid cell it is in, whether a
+// falling stream is passing through it, and which glyph from an atlas to show.
 ---
 
 <canvas id="matrix-rain" aria-hidden="true"></canvas>
@@ -21,26 +24,52 @@
 
 <script>
     import {createShader, createProgram} from "../../scripts/gl";
+    import {startGpuRain} from "../../scripts/matrixRain";
 
     const GLYPHS = "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789Z:.=*+-<>¦|";
     const ATLAS_GRID = 8;        // 8x8 = 64 glyph slots
     const ATLAS_CELL = 64;       // px per glyph in the atlas texture
     const CELL_CSS_PX = 18;      // on-screen glyph size in CSS pixels
+    const MAX_FPS = 30;          // streams move in whole cells; more frames buy nothing
+    const MAX_DPR = 1.5;         // faint background glyphs: full 2x isn't worth the fill
 
     // With Astro's ClientRouter this module only runs once per session, so
     // (re)start on every page load and tear down before the page is swapped.
     let stop: (() => void) | undefined;
+    let generation = 0;   // a newer init/teardown invalidates a start still in flight
 
-    document.addEventListener("astro:page-load", () => {
+    function startGl(canvas: HTMLCanvasElement) {
+        const gl = canvas.getContext("webgl2", {premultipliedAlpha: true, antialias: false});
+        if (gl && !gl.isContextLost()) stop = start(canvas, gl);
+    }
+
+    function init() {
         stop?.();
         stop = undefined;
+        const mine = ++generation;
         const canvas = document.querySelector<HTMLCanvasElement>("#matrix-rain");
-        const gl = canvas?.getContext("webgl2", {premultipliedAlpha: true, antialias: false});
-        if (canvas && gl) {
-            stop = start(canvas, gl);
+        if (!canvas) return;
+        if (!("gpu" in navigator)) { startGl(canvas); return; }
+        startGpuRain(canvas).then((s) => {
+            if (mine !== generation) { s?.(); return; }   // navigated away meanwhile
+            if (s) stop = s;
+            else startGl(canvas);                          // WebGPU present but unusable
+        }, () => { if (mine === generation) startGl(canvas); });
+    }
+
+    document.addEventListener("astro:page-load", () => {
+        init();
+        // if the GPU drops the context (driver reset, too many contexts), stop
+        // drawing into it, and start again once the browser restores it
+        const canvas = document.querySelector<HTMLCanvasElement>("#matrix-rain");
+        if (canvas && !canvas.dataset.lossHandled) {
+            canvas.dataset.lossHandled = "1";
+            canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); stop?.(); stop = undefined; });
+            canvas.addEventListener("webglcontextrestored", init);
         }
     });
     document.addEventListener("astro:before-swap", () => {
+        generation++;
         stop?.();
         stop = undefined;
     });
@@ -127,7 +156,7 @@
             vec3 head  = vec3(0.922, 0.859, 0.698);   // #ebdbb2
             bool isHead = b > 1.0;
             vec3 color  = isHead ? head : green;
-            float alpha = mask * (isHead ? 0.55 : b * 0.35);
+            float alpha = mask * (isHead ? 0.18 : b * 0.1);   // faint: keep the text readable
 
             outColor = vec4(color * alpha, alpha);   // premultiplied
         }`;
@@ -162,7 +191,7 @@
 
         let dpr = 1;
         function resize() {
-            dpr = Math.min(window.devicePixelRatio || 1, 2);
+            dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
             const w = Math.floor(canvas.clientWidth * dpr);
             const h = Math.floor(canvas.clientHeight * dpr);
             if (canvas.width !== w || canvas.height !== h) {
@@ -182,8 +211,13 @@
         }
 
         let raf = 0;
+        let lastDraw = -Infinity;
         function frame(ms: number) {
-            draw(ms / 1000);
+            // throttle: the rain only advances a cell at a time anyway
+            if (ms - lastDraw >= 1000 / MAX_FPS - 1) {
+                lastDraw = ms;
+                draw(ms / 1000);
+            }
             raf = requestAnimationFrame(frame);
         }
 
@@ -195,6 +229,7 @@
         return () => {
             cancelAnimationFrame(raf);
             window.removeEventListener("resize", resize);
+            if (gl.isContextLost()) return;   // nothing left to delete
             gl.deleteTexture(tex);
             gl.deleteVertexArray(vao);
             gl.deleteProgram(program);

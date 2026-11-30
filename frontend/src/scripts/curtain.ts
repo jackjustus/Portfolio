@@ -7,8 +7,13 @@
 
 import {curtainMoving, stageSettling, startFx, stopFx, warmFx} from "./curtainFx";
 import {browserAnimatedLastTraverse, linkTo} from "./traverse";
+import {wipeBusy} from "./wipe/core";
 
 type Mode = "curtain-out" | "curtain-in";
+
+let inFlight = false;
+/** Is a curtain transition running right now? */
+export const curtainBusy = () => inFlight;
 const LINKS = "a[data-curtain], a[data-curtain-in]";
 
 function preload(link: HTMLAnchorElement) {
@@ -23,19 +28,27 @@ function preload(link: HTMLAnchorElement) {
 
 export function setupCurtain() {
     let active: Mode | null = null;
+    let run = 0;           // which curtain run the class/cleanup belongs to
+    let swapped = false;   // has this run's navigation reached the swap?
     const root = document.documentElement;
+
+    const finish = (which: number) => {
+        if (which !== run) return;   // a stale run (e.g. a skipped transition) mustn't end the current one
+        if (active) root.classList.remove(active);
+        active = null;
+        inFlight = false;
+    };
 
     const activate = (link: HTMLAnchorElement) => {
         preload(link);
-        if (active) root.classList.remove(active);
         active = "curtainIn" in link.dataset ? "curtain-in" : "curtain-out";
         root.classList.add(active);
+        inFlight = true;
+        swapped = false;
+        const mine = ++run;
         startFx(link, active === "curtain-in");
-    };
-
-    const finish = () => {
-        if (active) root.classList.remove(active);
-        active = null;
+        // if the navigation never gets as far as the swap, don't leave the class on
+        setTimeout(() => { if (run === mine && !swapped) { finish(mine); stopFx(); } }, 8000);
     };
 
     // warm the destination's hero image as soon as the link is a likely click
@@ -51,6 +64,13 @@ export function setupCurtain() {
         if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
         const link = (ev.target as Element | null)?.closest?.(LINKS) as HTMLAnchorElement | null;
         if (!link) return;
+        if (active || wipeBusy()) {
+            // already on the way somewhere: a second click would restart the
+            // curtain and race the first navigation
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
+        }
         if (import.meta.env.DEV) console.info("[curtain] click", {viewTransitions: "startViewTransition" in document, webgpu: "gpu" in navigator});
         activate(link);
     }, {capture: true});
@@ -68,13 +88,15 @@ export function setupCurtain() {
 
     document.addEventListener("astro:before-swap", (ev: any) => {
         if (!active) return;
+        swapped = true;
+        const mine = run;
         const vt = ev.viewTransition;
         if (vt?.finished) {
             vt.ready?.then(curtainMoving, curtainMoving);
-            vt.finished.finally(finish);
+            vt.finished.finally(() => finish(mine));
         } else {
             curtainMoving();
-            setTimeout(finish, 3000);   // fallback router: no native transition
+            setTimeout(() => finish(mine), 3000);   // fallback router: no native transition
         }
     });
 
