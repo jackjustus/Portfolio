@@ -204,22 +204,46 @@ let reveal: { at: number; style: string } | null = null;
  *  ms) and which effect it was; lets the destination continue its animation. */
 export const lastReveal = () => reveal;
 
-/**
- * Play an effect around a navigation to `link`.
- *
- * For a click it navigates itself once the screen is covered. For Back/Forward
- * (pass the navigation's abort `signal`) Astro is already navigating: the
- * returned promise resolves once the screen is covered, so Astro's loader can
- * wait for it, and the reveal follows the swap the same way.
- */
-function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY: number, traverse?: AbortSignal): Promise<void> {
+/** A running transition, waiting to be told which navigation it belongs to. */
+interface Wipe {
+    /** Resolves once the screen is covered: the swap may happen from then on. */
+    covered: Promise<void>;
+    /** The navigation's abort signal, so an interrupted navigation uncovers. */
+    attach(signal: AbortSignal): void;
+}
+
+// A transition started by a click, waiting for its navigation to begin.
+let pendingWipe: Wipe | null = null;
+
+/** Size the canvas to the viewport and present one empty frame, so a click
+ *  doesn't pay for allocating the full-screen swap chain. */
+function primeCanvas() {
     const g = gpu;
     const canvas = canvasEl();
-    const href = link.href;
-    if (!g || !canvas) {
-        if (!traverse) location.href = href;
-        return Promise.resolve();
-    }
+    if (!g || !canvas || busy) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(window.innerWidth * dpr), h = Math.floor(window.innerHeight * dpr);
+    if (canvas.width === w && canvas.height === h) return;
+    canvas.width = w;
+    canvas.height = h;
+    const enc = g.device.createCommandEncoder();
+    enc.beginRenderPass({colorAttachments: [{
+        view: g.ctx.getCurrentTexture().createView(),
+        loadOp: "clear", storeOp: "store", clearValue: {r: 0, g: 0, b: 0, a: 0},
+    }]}).end();
+    g.device.queue.submit([enc.finish()]);
+}
+
+/**
+ * Play an effect around a navigation to `link`. It only animates: the
+ * navigation is started by whoever calls it (a click calls navigate() at
+ * once; Back/Forward is already navigating), and the astro:before-preparation
+ * hook makes Astro's loader wait for both the page and the cover, so the next
+ * page loads while the cover plays and is swapped in underneath it.
+ */
+function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY: number): Wipe {
+    const g = gpu!;
+    const canvas = canvasEl()!;
     busy = true;
     // the covered page can't be seen, so it mustn't take clicks or focus either
     // (a second click on a hidden link would start a competing navigation)
@@ -229,8 +253,8 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.style.display = "block";
-    canvas.width = Math.floor(window.innerWidth * dpr);
-    canvas.height = Math.floor(window.innerHeight * dpr);
+    const cw = Math.floor(window.innerWidth * dpr), ch = Math.floor(window.innerHeight * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }   // usually primed already
     const W = canvas.width, H = canvas.height;
     const ox = clientX * dpr, oy = clientY * dpr;
     const maxR = Math.max(
@@ -270,12 +294,16 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
 
     let markCovered = () => {};
     const covered = new Promise<void>((r) => (markCovered = r));
+    let signal: AbortSignal | null = null;
+    let interrupt = (_: boolean) => {};
+    const interrupted = new Promise<boolean>((r) => (interrupt = r));
+    // listen now: the new page can't load before the cover is done (the loader
+    // waits for it), but the listener must be in place when it does
+    const loaded = waitFor("astro:page-load", 10000 + (effect.coverDur + effect.holdDur) * 1000);
 
     (async () => {
         try {
             await sleep((effect.coverDur + effect.holdDur) * 1000);
-
-            const loaded = waitFor("astro:page-load", 10000);
             // The overlay already hides the page, so skip the browser's view
             // transition: its animated page snapshot paints above our canvas
             // (Astro's body "slide"), which flashes the new page mid-wipe.
@@ -284,16 +312,9 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
             document.addEventListener("astro:before-swap", skipViewTransition, {once: true});
             markCovered();
 
-            let ok: boolean;
-            if (traverse) {
-                // another navigation can cut in; don't sit covered until the timeout
-                const interrupted = new Promise<boolean>((r) => traverse.addEventListener("abort", () => r(false), {once: true}));
-                ok = traverse.aborted ? false : await Promise.race([loaded, interrupted]);
-            } else {
-                await navigate(href);
-                ok = await loaded;
-            }
-            if (!ok) throw new Error(traverse?.aborted ? "navigation interrupted" : "navigation timed out");
+            // another navigation can cut in; don't sit covered until the timeout
+            const ok = await Promise.race([loaded, interrupted]);
+            if (!ok) throw new Error(signal?.aborted ? "navigation interrupted" : "navigation timed out");
 
             phase = 1;
             t0 = last = performance.now();
@@ -302,7 +323,6 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
             await sleep(effect.revealDur * 1000);
         } catch (err) {
             console.warn("[page-wipe]", err);
-            if (!traverse && location.href !== href) location.href = href;
         } finally {
             markCovered();
             document.removeEventListener("astro:before-swap", skipViewTransition);
@@ -315,7 +335,14 @@ function play(effect: Effect, link: HTMLAnchorElement, clientX: number, clientY:
         }
     })();
 
-    return covered;
+    return {
+        covered,
+        attach(s) {
+            signal = s;
+            if (s.aborted) interrupt(false);
+            else s.addEventListener("abort", () => interrupt(false), {once: true});
+        },
+    };
 }
 
 export function registerEffect(name: string, factory: EffectFactory) {
@@ -343,9 +370,25 @@ export function setupPageWipe() {
     for (const type of ["pointerover", "focusin", "touchstart"]) {
         document.addEventListener(type, (ev) => {
             const link = (ev.target as Element | null)?.closest?.("a[data-wipe]") as HTMLAnchorElement | null;
-            if (link) warm(styleOf(link));
+            if (!link) return;
+            warm(styleOf(link));
+            primeCanvas();   // a click is likely: have the full-screen canvas ready
         }, {passive: true});
     }
+
+    // Start the transition and the navigation together; the hook below makes
+    // the swap wait for the cover.
+    const begin = (effect: Effect, link: HTMLAnchorElement, x: number, y: number) => {
+        const wipe = play(effect, link, x, y);
+        pendingWipe = wipe;
+        navigate(link.href)
+            .then(() => {
+                // Astro never got as far as preparing (e.g. it fell back to a
+                // full page load): don't sit covered waiting for a swap
+                if (pendingWipe === wipe) { pendingWipe = null; wipe.attach(AbortSignal.abort()); }
+            })
+            .catch(() => { location.href = link.href; });
+    };
 
     // capture phase so we run before Astro's ClientRouter link handler
     window.addEventListener("click", (ev) => {
@@ -370,7 +413,7 @@ export function setupPageWipe() {
             y = r.top + r.height / 2;
         }
         const effect = ready.get(name);
-        if (gpu && effect) { play(effect, link, x, y); return; }
+        if (gpu && effect && canvasEl()) { begin(effect, link, x, y); return; }
 
         // Still building (very fast click after load) or unavailable: give it a
         // moment, then play or fall back to a plain navigation rather than
@@ -379,25 +422,29 @@ export function setupPageWipe() {
         const timeout = sleep(300).then(() => null);
         Promise.race([ensureEffect(name), timeout]).then(e => {
             busy = false;
-            if (e && gpu) { ready.set(name, e); play(e, link, x, y); return; }
+            if (e && gpu && canvasEl()) { ready.set(name, e); begin(e, link, x, y); return; }
             console.warn(`[page-wipe] effect "${name}" ${e === null ? "unavailable or still building" : "failed"}; navigating normally`);
             navigate(link.href);
         });
     }, {capture: true});
 
-    // Back/Forward: play whatever the link to that page would have played,
-    // unless the browser already animated it (swipe gestures)
     document.addEventListener("astro:before-preparation", (e: any) => {
-        if (e.navigationType !== "traverse" || busy || !gpu || browserAnimatedLastTraverse()) return;
-        const link = linkTo(e.to, "a[data-wipe]");
-        const effect = link && ready.get(link.dataset.wipeStyle || "compile");
-        if (!link || !effect) return;
-        const r = link.getBoundingClientRect();
-        const covered = play(effect, link, r.left + r.width / 2, r.top + r.height / 2, e.signal);
+        let wipe = pendingWipe;   // a click's transition, already playing
+        pendingWipe = null;
+        if (!wipe) {
+            // Back/Forward: play whatever the link to that page would have
+            // played, unless the browser already animated it (swipe gestures)
+            if (e.navigationType !== "traverse" || busy || !gpu || !canvasEl() || browserAnimatedLastTraverse()) return;
+            const link = linkTo(e.to, "a[data-wipe]");
+            const effect = link && ready.get(link.dataset.wipeStyle || "compile");
+            if (!link || !effect) return;
+            const r = link.getBoundingClientRect();
+            wipe = play(effect, link, r.left + r.width / 2, r.top + r.height / 2);
+        }
+        wipe.attach(e.signal);
+        // fetch the page while the cover plays; swap once both are done
         const load = e.loader;
-        e.loader = async () => {
-            await covered;
-            await load();
-        };
+        const covered = wipe.covered;
+        e.loader = () => Promise.all([load(), covered]).then(() => {});
     });
 }

@@ -104,9 +104,9 @@ export function setupCurtain() {
         if (!active) return;
         root.classList.add(active);
         if (active === "curtain-in") return;
-        stageSettling();
         // start the stage's push-in now, so it is already moving under the curtain
         const stage = document.querySelector<HTMLElement>("[data-curtain-stage]");
+        stageSettling(stage);
         if (stage) {
             stage.classList.add("curtain-settle");
             stage.addEventListener("animationend", () => stage.classList.remove("curtain-settle"), {once: true});

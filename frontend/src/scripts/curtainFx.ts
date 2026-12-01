@@ -173,6 +173,8 @@ let raf = 0;
 let clickT = 0;
 let flyT: number | null = null;
 let settleT: number | null = null;
+let heroAt: number | null = null;   // when the page's real hero image is showing (not its blurred placeholder)
+const BLUR_FADE_MS = 500;           // HeroImg's placeholder blur fades out over this once the image decodes
 let bind: any = null;
 let photo: { view: any; aspect: number } | null = null;
 
@@ -209,13 +211,13 @@ function initGpu(): Promise<Gpu | null> {
             color: {srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add"},
             alpha: {srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add"},
         };
-        const pipe = device.createRenderPipeline({
+        const pipe = await device.createRenderPipelineAsync({
             layout: "auto",
             vertex: {module: mod, entryPoint: "vs"},
             fragment: {module: mod, entryPoint: "fs", targets: [{format, blend: additive}]},
             primitive: {topology: "triangle-list"},
         });
-        const prepPipe = (entryPoint: string) => device.createRenderPipeline({
+        const prepPipe = (entryPoint: string) => device.createRenderPipelineAsync({
             layout: "auto",
             vertex: {module: prepMod, entryPoint: "vs"},
             fragment: {module: prepMod, entryPoint, targets: [{format: "rgba8unorm"}]},
@@ -228,7 +230,7 @@ function initGpu(): Promise<Gpu | null> {
         if (import.meta.env.DEV) {
             device.addEventListener?.("uncapturederror", (e: any) => console.warn("[curtain-fx] GPU error:", e.error?.message));
         }
-        return {device, ctx, pipe, prep: {extract: prepPipe("extract"), down: prepPipe("down")}, ubuf, sampler, blank};
+        return {device, ctx, pipe, prep: {extract: await prepPipe("extract"), down: await prepPipe("down")}, ubuf, sampler, blank};
     })().catch((err) => { console.warn("[curtain-fx] WebGPU unavailable:", err); return null; });
     return gpu;
 }
@@ -299,7 +301,7 @@ export function warmFx(link: HTMLAnchorElement) {
 export async function startFx(link: HTMLAnchorElement, reverse = false) {
     stopFx();
     clickT = performance.now();
-    flyT = settleT = null;
+    flyT = settleT = heroAt = null;
     running = true;
     const g = await initGpu();
     const c = canvas();
@@ -340,6 +342,9 @@ export async function startFx(link: HTMLAnchorElement, reverse = false) {
         // curtain in: same motion backwards; it waits off the top until it starts
         const p = reverse ? (flyT === null ? 1 : 1 - Math.min(t, 1)) : t;
         const stageAge = reverse || flyT === null ? -1 : (now - flyT) / 1000;
+        // bloom and haze light the photo, so they wait for the real image: on a
+        // slow load they'd otherwise glow over the blurred placeholder
+        const photoAge = stageAge < 0 || heroAt === null ? -1 : (now - Math.max(flyT!, heroAt)) / 1000;
         const clickAge = (now - clickT) / 1000;
         const landed = reverse && flyT !== null ? (now - flyT) / 1000 - dur : -1;
         const {a, b, f} = hemKeys(p);
@@ -349,8 +354,8 @@ export async function startFx(link: HTMLAnchorElement, reverse = false) {
         const glow = reverse
             ? (flyT === null ? 0 : smooth(0.05, 0.4, t)) * (1 - smooth(0, 0.6, landed))
             : smooth(0, 0.3, clickAge) * (1 - smooth(0.6, 0.95, p));
-        const bloom = stageAge < 0 ? 0 : 1 - smooth(0, 1.8, stageAge);
-        const haze = stageAge < 0 ? 0 : 0.8 * smooth(0.2, 1.0, stageAge) * (1 - smooth(2.8, STAGE_FX_DUR, stageAge));
+        const bloom = photoAge < 0 ? 0 : 1 - smooth(0, 1.8, photoAge);
+        const haze = photoAge < 0 ? 0 : 0.8 * smooth(0.2, 1.0, photoAge) * (1 - smooth(2.8, STAGE_FX_DUR, photoAge));
         const settle = settleT === null ? settleScale(0) : settleScale((now - settleT) / 1000);
         const fade = 1 - smooth(0, window.innerHeight * 0.4, window.scrollY);
 
@@ -377,8 +382,9 @@ export async function startFx(link: HTMLAnchorElement, reverse = false) {
         // once the curtain is gone, stop as soon as nothing is visible (faded,
         // or scrolled away) rather than running the full haze time
         const flown = flyT !== null && (reverse ? landed > 0 : t >= 1);
-        const invisible = fade * Math.max(glow, bloom, haze) < 0.003;
-        const done = (reverse ? landed > 0.7 : stageAge > (photo ? STAGE_FX_DUR : FLY_DUR))   // everything has faded
+        const waitingForHero = !reverse && !!photo && (heroAt === null || now < heroAt);
+        const invisible = !waitingForHero && fade * Math.max(glow, bloom, haze) < 0.003;
+        const done = (reverse ? landed > 0.7 : (photo && heroAt !== null ? photoAge > STAGE_FX_DUR : stageAge > FLY_DUR + 8))   // everything has faded
             || (flown && invisible)
             || (flyT === null && clickAge > 6);                                               // the transition never started
         if (done) { log("done", {curtainMoved: flyT !== null, photo: !!photo}); stopFx(); return; }
@@ -394,8 +400,15 @@ export function curtainMoving() {
 }
 
 /** The new page is in and its hero has started settling. */
-export function stageSettling() {
-    if (running) settleT = performance.now();
+export function stageSettling(stage?: HTMLElement | null) {
+    if (!running) return;
+    settleT = performance.now();
+    // note when the real hero is on screen (decoded, placeholder blur faded)
+    const img = stage?.querySelector("img");
+    if (!img) { heroAt = performance.now(); return; }
+    const shown = () => { if (running) heroAt = performance.now() + BLUR_FADE_MS; };
+    if (img.complete && img.naturalWidth) shown();
+    else img.decode().then(shown, shown);
 }
 
 export function stopFx() {

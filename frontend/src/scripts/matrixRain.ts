@@ -116,7 +116,7 @@ function build(device: any, format: string): Promise<Res> {
                 mod.getCompilationInfo().then((info: any) => info.messages.forEach((m: any) =>
                     console.warn(`[matrix-rain] ${m.lineNum}:${m.linePos} ${m.type}: ${m.message}`)));
             }
-            const pipe = device.createRenderPipeline({
+            const pipe = await device.createRenderPipelineAsync({
                 layout: "auto",
                 vertex: {module: mod, entryPoint: "vs"},
                 fragment: {module: mod, entryPoint: "fs", targets: [{format}]},

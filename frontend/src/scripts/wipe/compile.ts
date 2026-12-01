@@ -501,7 +501,7 @@ async function buildShared(device: any, format: string, ubuf: any) {
     checkShader("compile/tiles", tileMod);
     checkShader("compile/particles", partMod);
 
-    const tilePipe = device.createRenderPipeline({
+    const tilePipe = await device.createRenderPipelineAsync({
         layout: "auto",
         vertex: {module: tileMod, entryPoint: "vs"},
         fragment: {module: tileMod, entryPoint: "fs", targets: [{format}]},
@@ -521,11 +521,11 @@ async function buildShared(device: any, format: string, ubuf: any) {
             {binding: 2, visibility: GPUShaderStage.VERTEX, buffer: {type: "read-only-storage"}},
         ],
     });
-    const simPipe = device.createComputePipeline({
+    const simPipe = await device.createComputePipelineAsync({
         layout: device.createPipelineLayout({bindGroupLayouts: [simLayout]}),
         compute: {module: partMod, entryPoint: "sim"},
     });
-    const partPipe = device.createRenderPipeline({
+    const partPipe = await device.createRenderPipelineAsync({
         layout: device.createPipelineLayout({bindGroupLayouts: [drawLayout]}),
         vertex: {module: partMod, entryPoint: "pvs"},
         fragment: {module: partMod, entryPoint: "pfs", targets: [{format, blend: BLEND}]},
