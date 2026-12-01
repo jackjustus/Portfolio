@@ -5,7 +5,7 @@
 // right after the swap (before the browser captures the new state) and only
 // removed once the transition has finished.
 
-import {curtainMoving, stageSettling, startFx, stopFx, warmFx} from "./curtainFx";
+import {curtainMoving, startFx, stopFx, warmFx} from "./curtainFx";
 import {browserAnimatedLastTraverse, linkTo} from "./traverse";
 import {wipeBusy} from "./wipe/core";
 
@@ -46,7 +46,7 @@ export function setupCurtain() {
         inFlight = true;
         swapped = false;
         const mine = ++run;
-        startFx(link, active === "curtain-in");
+        startFx(active === "curtain-in");
         // if the navigation never gets as far as the swap, don't leave the class on
         setTimeout(() => { if (run === mine && !swapped) { finish(mine); stopFx(); } }, 8000);
     };
@@ -55,7 +55,7 @@ export function setupCurtain() {
     for (const type of ["pointerover", "focusin", "touchstart"]) {
         document.addEventListener(type, (ev) => {
             const link = (ev.target as Element | null)?.closest?.(LINKS) as HTMLAnchorElement | null;
-            if (link) { preload(link); warmFx(link); }
+            if (link) { preload(link); warmFx(); }
         }, {passive: true});
     }
 
@@ -106,7 +106,6 @@ export function setupCurtain() {
         if (active === "curtain-in") return;
         // start the stage's push-in now, so it is already moving under the curtain
         const stage = document.querySelector<HTMLElement>("[data-curtain-stage]");
-        stageSettling(stage);
         if (stage) {
             stage.classList.add("curtain-settle");
             stage.addEventListener("animationend", () => stage.classList.remove("curtain-settle"), {once: true});

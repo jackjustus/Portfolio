@@ -54,12 +54,6 @@ const SETTLE_DIM = 0.82;             // brightness
 const EASE_SETTLE: Bez = [0.2, 0.55, 0.15, 1];
 export const SETTLE_ORIGIN = [0.5, 0.4];   // transform-origin, fraction of the frame
 
-/** Scale of the stage image at t seconds after it starts settling. */
-export function settleScale(t: number): number {
-    const k = bezier(EASE_SETTLE, Math.min(Math.max(t / SETTLE_DUR, 0), 1));
-    return SETTLE_FROM + (1 - SETTLE_FROM) * k;
-}
-
 /** Vertical offset of the curtain, % of its height, at progress p (0..1). */
 export function flyOffset(p: number): number {
     if (p <= 0) return 0;

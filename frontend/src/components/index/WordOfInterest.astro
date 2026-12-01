@@ -1,7 +1,7 @@
 ---
-const { text, href, wipe, wipeStyle, curtain, curtainFx } = Astro.props;
+const { text, href, wipe, wipeStyle, curtain } = Astro.props;
 ---
-<a class="word-of-interest" href = {href} data-wipe={wipe} data-wipe-style={wipeStyle} data-curtain={curtain} data-curtain-fx={curtainFx}>
+<a class="word-of-interest" href = {href} data-wipe={wipe} data-wipe-style={wipeStyle} data-curtain={curtain}>
     {text}
 </a>
 <style>

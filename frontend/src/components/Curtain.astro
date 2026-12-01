@@ -4,16 +4,13 @@
 // flat image and flown out of frame like a house curtain, with a billowing
 // fabric hem, revealing the new page already live underneath, whose hero
 // settles from a slow push-in. A WebGPU layer (#curtain-fx) adds the stage
-// light spilling from under the hem and, on the revealed photo, a bloom that
-// settles like eyes adjusting and haze drifting through its beams.
+// light spilling from under the hem.
 //
 // `data-curtain-in` on a link plays it in reverse: the destination comes down
 // over the current page like a curtain flying in.
 //
-// Opt a link in with `data-curtain` (an image srcset to preload, optional) and
-// `data-curtain-fx` (a same-origin copy of the destination hero for the
-// bloom/haze, optional; see pages/lx/hero-fx.jpg.ts). On the destination, mark the hero's clipping frame
-// with `data-curtain-stage`.
+// Opt a link in with `data-curtain` (an image srcset to preload, optional). On
+// the destination, mark the hero's clipping frame with `data-curtain-stage`.
 //
 // Astro disables view-transition animations under prefers-reduced-motion with
 // `::view-transition-*(*) { animation: none !important }`. These selectors
