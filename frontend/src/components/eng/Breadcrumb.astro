@@ -1,0 +1,77 @@
+---
+// Terminal prompt showing where you are: mac@jackjust ~/eng/website$
+// `~` goes home (with the reverse "decompile" transition, converging on the
+// index page's engineering link); every other segment but the last links to
+// that level. The user is the visitor's device, filled in on the client
+// (`guest` until then, or if it can't be told). Positioned out of the flow so
+// it doesn't move the page's own header.
+const segs = Astro.url.pathname.split("/").filter(Boolean);
+const crumbs = segs.map((name, i) => ({name, href: "/" + segs.slice(0, i + 1).join("/") + "/"}));
+---
+
+<nav class="crumbs" aria-label="Breadcrumb">
+    <span class="who" aria-hidden="true"><span data-prompt-user>guest</span>@jackjust&nbsp;</span><a
+        href="/"
+        data-home
+        data-wipe="home"
+        data-wipe-style="decompile"
+        data-wipe-focus='a[data-wipe="ENGINEERING"]'
+        aria-label="Home"
+    >~</a>{crumbs.map((c, i) => (
+        <Fragment>/{i < crumbs.length - 1
+            ? <a href={c.href}>{c.name}</a>
+            : <span aria-current="page">{c.name}</span>}</Fragment>
+    ))}<span class="who" aria-hidden="true">$</span>
+</nav>
+
+<script>
+    // best-effort device name from the user agent; purely cosmetic
+    function device(): string {
+        const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+        const ua = navigator.userAgent;
+        const hint = nav.userAgentData?.platform ?? "";
+        if (/iPhone|iPod/.test(ua)) return "iphone";
+        if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "ipad";
+        if (/Android/i.test(ua) || hint === "Android") return "android";
+        if (/CrOS/.test(ua) || hint === "Chrome OS") return "chromebook";
+        if (/Mac/.test(ua) || hint === "macOS") return "mac";
+        if (/Windows/.test(ua) || hint === "Windows") return "windows";
+        if (/Linux/.test(ua) || hint === "Linux") return "linux";
+        return "guest";
+    }
+
+    function fill() {
+        const name = device();
+        document.querySelectorAll<HTMLElement>("[data-prompt-user]").forEach((el) => (el.textContent = name));
+    }
+
+    fill();
+    document.addEventListener("astro:page-load", fill);   // ClientRouter swaps
+</script>
+
+<style>
+    /*noinspection CssUnresolvedCustomProperty*/
+    .crumbs {
+        position: absolute;
+        top: 1rem;
+        left: 1.5rem;
+        z-index: 1;
+        font-family: var(--font-vga), monospace;
+        -webkit-font-smoothing: none;
+        font-size: 16px;
+        color: #a89984;
+    }
+    a {
+        color: #ebdbb2;
+        text-decoration: none;
+    }
+    a:hover,
+    a:focus-visible {
+        color: #282828;
+        background: #ebdbb2;
+        outline: none;
+    }
+    [aria-current="page"] {
+        color: #b8bb26;
+    }
+</style>

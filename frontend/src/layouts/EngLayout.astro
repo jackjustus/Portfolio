@@ -1,8 +1,10 @@
 ---
 import Layout from './Layout.astro';
+import Breadcrumb from '../components/eng/Breadcrumb.astro';
 const { title } = Astro.props;
 ---
 <Layout title={title}>
+    <Breadcrumb />
     <div><slot /></div>
 </Layout>
 

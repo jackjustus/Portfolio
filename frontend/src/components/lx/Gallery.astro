@@ -62,33 +62,103 @@ const rendered = tiles.map((t) => ({
 const slots = rendered.reduce((n, t) => n + (t.wide ? 2 : 1), 0);
 if (slots % 3) console.warn(`[Gallery] ${slots} slots is not a multiple of 3 — last column will be short`);
 const cols = Math.ceil(slots / 3);
+
+/* The strip renders twice so the belt can loop seamlessly. Images are held
+   back (data-src/data-srcset) until the page's hero has loaded: lazy loading
+   alone still fetches them, since the browser starts lazy images well before
+   they scroll into view and the reel sits only a couple of screens down. */
+const tileAttrs = (t: (typeof rendered)[number], copy: boolean, deferred: boolean) => {
+    const src = cdn(t.path, t.wide ? 600 : 400);
+    const set = srcset(t.path, t.wide ? [600, 1200] : [400, 800]);
+    return {
+        ...(deferred ? {'data-src': src, 'data-srcset': set} : {src, srcset: set}),
+        sizes: t.wide ? '45vh' : '22vh',
+        alt: copy ? '' : t.alt,
+        loading: 'lazy' as const,
+        fetchpriority: 'low' as const,
+        decoding: 'async' as const,
+        class: t.wide ? 'tile wide' : 'tile',
+    };
+};
 ---
 
 <div class="stage-track">
 <section class="stage">
     <div class="reel">
-        <div class="belt" style={`--cols: ${cols}`}>
+        <div class="belt" style={`--cols: ${cols}`} data-deferred>
             {[false, true].map((copy) => (
                 <div class="gallery" aria-hidden={copy ? 'true' : undefined}>
-                    {rendered.map((t) => (
-                        <img
-                            src={cdn(t.path, t.wide ? 600 : 400)}
-                            srcset={srcset(t.path, t.wide ? [600, 1200] : [400, 800])}
-                            sizes={t.wide ? '45vh' : '22vh'}
-                            alt={copy ? '' : t.alt}
-                            loading="lazy"
-                            fetchpriority="low"
-                            decoding="async"
-                            class={t.wide ? 'tile wide' : 'tile'}
-                        />
-                    ))}
+                    {rendered.map((t) => <img {...tileAttrs(t, copy, true)} />)}
                 </div>
             ))}
         </div>
+        <!-- without JS nothing would release the deferred images: use this copy -->
+        <noscript>
+            <style>.belt[data-deferred] { display: none; }</style>
+            <div class="belt" style={`--cols: ${cols}`}>
+                {[false, true].map((copy) => (
+                    <div class="gallery" aria-hidden={copy ? 'true' : undefined}>
+                        {rendered.map((t) => <img {...tileAttrs(t, copy, false)} />)}
+                    </div>
+                ))}
+            </div>
+        </noscript>
     </div>
     {Astro.slots.has('default') && <div class="title-card"><slot /></div>}
+    <!-- WCAG 2.2.2 (Pause, Stop, Hide): moving content needs a way to stop it -->
+    <button class="belt-toggle" type="button" aria-pressed="false" aria-label="Pause gallery" data-belt-toggle>
+        <svg class="icon-pause" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="3" y="2" width="3.5" height="12" fill="currentColor"/>
+            <rect x="9.5" y="2" width="3.5" height="12" fill="currentColor"/>
+        </svg>
+        <svg class="icon-play" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M4 2 L14 8 L4 14 Z" fill="currentColor"/>
+        </svg>
+    </button>
 </section>
 </div>
+
+<script>
+    // Release the gallery's images once the hero has had the bandwidth to
+    // itself: when it has loaded, when the visitor scrolls toward the gallery,
+    // or after a few seconds regardless.
+    function releaseGallery() {
+        const belt = document.querySelector<HTMLElement>(".belt[data-deferred]");
+        if (!belt) return;
+        let done = false;
+        const release = () => {
+            if (done) return;
+            done = true;
+            window.removeEventListener("scroll", onScroll);
+            belt.querySelectorAll<HTMLImageElement>("img[data-src]").forEach((img) => {
+                img.srcset = img.dataset.srcset ?? "";
+                img.src = img.dataset.src ?? "";
+                img.removeAttribute("data-src");
+                img.removeAttribute("data-srcset");
+            });
+            belt.removeAttribute("data-deferred");
+        };
+        const onScroll = () => { if (window.scrollY > window.innerHeight * 0.5) release(); };
+        window.addEventListener("scroll", onScroll, {passive: true});
+        setTimeout(release, 6000);
+        const hero = document.querySelector<HTMLImageElement>("img[data-hero]");
+        if (!hero || (hero.complete && hero.naturalWidth)) release();
+        else hero.decode().then(release, release);
+    }
+    releaseGallery();
+    document.addEventListener("astro:page-load", releaseGallery);   // ClientRouter swaps
+
+    // one delegated listener survives ClientRouter swaps; the state lives on the
+    // button itself, so a fresh page starts playing again
+    document.addEventListener("click", (ev) => {
+        const btn = (ev.target as Element | null)?.closest?.("[data-belt-toggle]") as HTMLButtonElement | null;
+        if (!btn) return;
+        const paused = btn.getAttribute("aria-pressed") !== "true";
+        btn.setAttribute("aria-pressed", String(paused));
+        btn.setAttribute("aria-label", paused ? "Play gallery" : "Pause gallery");
+        btn.closest(".stage")?.querySelector(".belt")?.classList.toggle("paused", paused);
+    });
+</script>
 
 <style>
     /* The surface that will pin. `.reel` and `.title-card` stack in one grid
@@ -175,10 +245,43 @@ const cols = Math.ceil(slots / 3);
         animation: belt-run calc(var(--cols) * 6s) linear infinite;
     }
 
-    @media (prefers-reduced-motion: reduce) {
-        .belt {
-            animation-play-state: paused;
-        }
+    .belt.paused {
+        animation-play-state: paused;
+    }
+
+    .belt-toggle {
+        grid-area: stack;
+        align-self: end;
+        justify-self: end;
+        z-index: 2;
+        margin: 1.25rem;
+        width: 2.5rem;
+        height: 2.5rem;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        border: 1px solid rgb(250 235 215 / 0.45);
+        background: rgb(15 15 15 / 0.55);
+        color: antiquewhite;
+        cursor: pointer;
+        opacity: 0.7;
+        transition: opacity 0.2s ease, border-color 0.2s ease;
+    }
+
+    .belt-toggle:hover,
+    .belt-toggle:focus-visible {
+        opacity: 1;
+        border-color: antiquewhite;
+        outline: none;
+    }
+
+    .belt-toggle .icon-play,
+    .belt-toggle[aria-pressed="true"] .icon-pause {
+        display: none;
+    }
+
+    .belt-toggle[aria-pressed="true"] .icon-play {
+        display: block;
     }
 
     /* Rows are 1fr so they fill the reel's real content height even when a

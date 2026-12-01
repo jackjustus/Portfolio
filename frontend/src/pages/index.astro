@@ -2,6 +2,8 @@
 import Layout from '../layouts/Layout.astro';
 import Greeter from '../components/index/Greeter.astro';
 import WordOfInterest from "../components/index/WordOfInterest.astro";
+import {srcset} from "../scripts/cdn";
+import {HERO_PATH, HERO_WIDTHS} from "../data/lx";
 ---
 
 <Layout title="jack justus design">
@@ -13,11 +15,11 @@ import WordOfInterest from "../components/index/WordOfInterest.astro";
 	<div class="block">
 		<p>
 			Hey my name is Jack and i love{" "}
-			<WordOfInterest text="engineering," href="/eng/"/>{" "}
+			<WordOfInterest text="engineering," href="/eng/" wipe="ENGINEERING"/>{" "}
 			roller coasters,
 			<!--<WordOfInterest text="roller coasters," href=""/>{" "}-->
 			{" "}and{" "}
-			<WordOfInterest text="lighting design." href="/lx/"/>{" "}
+			<WordOfInterest text="lighting design." href="/lx/" curtain={srcset(HERO_PATH, HERO_WIDTHS)}/>{" "}
 			I'm currently studying at Boston University for a B.S. in Computer Engineering.
 		</p>
 	</div>
